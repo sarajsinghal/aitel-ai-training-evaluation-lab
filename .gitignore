@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+*.db
+.pytest_cache/
+.streamlit/secrets.toml
+.venv*/
+media/videos/
+*.db-shm
+*.db-wal
+*.mp4
+*.jpg
