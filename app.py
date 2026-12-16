@@ -382,7 +382,11 @@ elif page=="Prompt & Schema Lab":
     st.markdown("##### JSON Schema validator")
     instance=st.text_area("JSON instance",'{"name":"Asha","score":4}'); schema_text=st.text_area("JSON Schema",'{"type":"object","required":["name","score"],"properties":{"name":{"type":"string"},"score":{"type":"integer","minimum":1,"maximum":5}},"additionalProperties":false}')
     if st.button("Validate JSON"):
-        errors=validate_json_schema(instance,schema_text); st.error("\n".join(errors)) if errors else st.success("Valid against Draft 2020-12 JSON Schema.")
+        errors=validate_json_schema(instance,schema_text)
+        if errors:
+            st.error("\n".join(errors))
+        else:
+            st.success("Valid against Draft 2020-12 JSON Schema.")
 elif page=="Hindi-English Lab":
     st.subheader("Hindi-English Language Quality"); st.caption("Manual transcript comparison; no speech recognition is simulated."); ref=st.text_area("Reference transcript (gold)"); hyp=st.text_area("Candidate transcript")
     if st.button("Calculate WER and CER"):
