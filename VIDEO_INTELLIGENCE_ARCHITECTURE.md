@@ -14,7 +14,7 @@ The Video Intelligence Lab is an integrated AITEL Streamlit module. It uses the 
 
 ## Media and timestamps
 
-MP4 is validated by suffix and byte limit, then opened by OpenCV; undecodable or metadata-incomplete files are rejected. Frame time is derived from frame index / measured FPS, with frame selection rounded to the nearest frame. Frame images are saved as JPEG evidence. The app uses Streamlit's built-in video player plus timestamp/frame stepping. Playback speed depends on browser-native controls.
+MP4 is validated by suffix, ISO-BMFF `ftyp` signature, and byte limit, then opened by OpenCV; invalid metadata, clips over 10 minutes, clips over 33 megapixels, or undecodable files are rejected. Files receive generated names, identical bytes are deduplicated by SHA-256, and upload metadata plus audit are written transactionally. A failed decode, thumbnail, or database operation removes newly created media. Frame time is derived from frame index / measured FPS, with frame selection rounded to the nearest frame. Event, note, and error evidence must resolve to a JPEG inside the dedicated evidence folder and byte-match a newly extracted frame from the selected asset and frame index. The app uses Streamlit's built-in video player plus timestamp/frame stepping. Playback speed depends on browser-native controls.
 
 ## Human judgement boundary
 
@@ -22,4 +22,4 @@ This release is human-in-the-loop. It records what an evaluator says is visible;
 
 ## Security and operating limits
 
-Uploads are capped at 200 MB each and restricted to MP4 extensions plus decoder validation. Deploy only into a trusted, private environment: authentication is not yet implemented and local media storage is not durable hosted storage. Operators should add content-type sniffing, quotas, access controls, retention policy, antivirus scanning, and protected object storage before multi-user public deployment. Hash deduplication avoids storing byte-identical assets twice.
+Uploads are capped at 200 MB, 10 minutes, and 33 megapixels and restricted to MP4 extensions plus container-signature and decoder validation. Evidence paths are canonicalized before use to reject missing files and traversal outside the evidence directory. Deploy only with non-sensitive demonstration data: authentication is not implemented and local media storage is not durable hosted storage. Operators still need quotas, access controls, retention policy, antivirus scanning, a hardened media-processing sandbox, and protected object storage before multi-user deployment. Hash deduplication avoids storing byte-identical assets twice.

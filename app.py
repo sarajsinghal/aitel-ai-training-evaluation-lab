@@ -2,8 +2,12 @@ import json
 from pathlib import Path
 import pandas as pd
 import streamlit as st
-from aitel.db import init_db,execute,rows,audit
-from aitel.ml_lab import classification_experiment,leakage_demo
+from aitel.db import init_db,execute,rows,audit,safe_select
+from aitel.ml_lab import classification_experiment,leakage_demo,persist_experiment
+from aitel import prompt_lab
+from aitel import evaluation as human_evaluation
+from aitel import annotation
+from aitel import preference
 from aitel.validation import validate_json_schema
 from aitel import video_lab as vl
 
@@ -38,7 +42,7 @@ div[data-testid="stAlert"]{border-radius:14px}
 st.markdown('<div class="aitel-hero"><div class="aitel-kicker">AI training · evaluation · intelligence</div><h1>🧪 AITEL</h1><p>A hands-on laboratory for model quality, human feedback, and physical plausibility.</p></div>',unsafe_allow_html=True)
 with st.sidebar:
     st.markdown("### ✦ WORKSPACE")
-    actor=st.text_input("Current role / user", "demo-annotator")
+    actor=st.text_input("Demo identity (not authenticated)", "demo-annotator", help="This is a label for records, not a login or permission control.")
     st.markdown("**Your lab, your evidence**")
     st.caption("Local workspace · SQLite-backed records")
 
@@ -77,6 +81,7 @@ if page=="VIDEO INTELLIGENCE LAB":
     section=st.pills("Video workflow",sections,default=sections[0],key="video_section",label_visibility="collapsed",width="stretch",wrap=True)
     if section=="Video Dataset Manager":
         st.markdown("##### Upload video continuations")
+        st.info("Public demo notice: uploads are shared with this app's other visitors and stored on temporary hosting storage. Use only non-sensitive clips; files may disappear after a restart. Each MP4 is limited to 200 MB, 10 minutes, and 33 megapixels.")
         uploads=st.file_uploader("MP4 videos (maximum 200 MB each)",type=["mp4"],accept_multiple_files=True)
         if st.button("Store uploaded videos",disabled=not uploads):
             for up in uploads:
@@ -94,7 +99,7 @@ if page=="VIDEO INTELLIGENCE LAB":
                     st.write(f"Resolution {a['width']}×{a['height']} · {a['fps']:.3f} fps · {a['frame_count']} frames")
                     if a['thumbnail_path'] and Path(a['thumbnail_path']).exists(): st.image(a['thumbnail_path'],width=320)
                     st.caption(a['file_path'])
-            st.dataframe(pd.DataFrame(assets)[['video_uid','display_name','duration_seconds','width','height','fps','created_at']],use_container_width=True,hide_index=True)
+            st.dataframe(pd.DataFrame(assets)[['video_uid','display_name','duration_seconds','width','height','fps','created_at']],width="stretch",hide_index=True)
         else: st.info("Upload MP4 continuations to begin. Media files are kept outside the SQLite database.")
         st.markdown("##### Create task and associate continuations")
         if assets:
@@ -144,7 +149,7 @@ if page=="VIDEO INTELLIGENCE LAB":
                     try: vl.save_annotation(task['id'],asset['id'],requested,note,ev_path,frame_idx,actor); st.success("Annotation saved.")
                     except Exception as exc: st.error(str(exc))
             evs=rows("SELECT timestamp_seconds,event_type,description,frame_index,annotator FROM video_events WHERE task_id=? AND asset_id=? ORDER BY timestamp_seconds",(task['id'],asset['id']))
-            st.markdown("##### Event timeline"); st.dataframe(pd.DataFrame(evs),use_container_width=True,hide_index=True)
+            st.markdown("##### Event timeline"); st.dataframe(pd.DataFrame(evs),width="stretch",hide_index=True)
     elif section=="Physical Plausibility Evaluation":
         tasks=video_tasks()
         if not tasks: st.info("Create a video task first.")
@@ -186,10 +191,16 @@ if page=="VIDEO INTELLIGENCE LAB":
                     try: vl.save_error(task['id'],asset['id'],stamp,cat,severity,desc,expected_event,observed,reason,ep,fi,actor); st.success("Timestamped error and evidence saved.")
                     except Exception as exc: st.error(str(exc))
             st.markdown("##### Existing errors")
-            st.dataframe(pd.DataFrame(rows("SELECT timestamp_seconds,category,severity,description,expected_event,observed_event,annotator FROM physical_error_records WHERE task_id=? AND asset_id=? ORDER BY timestamp_seconds",(task['id'],asset['id']))),use_container_width=True,hide_index=True)
+            st.dataframe(pd.DataFrame(rows("SELECT timestamp_seconds,category,severity,description,expected_event,observed_event,annotator FROM physical_error_records WHERE task_id=? AND asset_id=? ORDER BY timestamp_seconds",(task['id'],asset['id']))),width="stretch",hide_index=True)
             if st.button("Mark no visible physical error",key="noerr"):
                 try: vl.mark_no_visible_error(task['id'],asset['id'],actor); st.success("No-visible-error decision recorded.")
                 except Exception as exc: st.error(str(exc))
+            marks=rows("SELECT annotator,created_at FROM video_no_error_records WHERE task_id=? AND asset_id=? ORDER BY created_at DESC",(task['id'],asset['id']))
+            if marks:
+                st.caption(f"No-visible-error mark recorded by {', '.join(item['annotator'] for item in marks)}.")
+                if st.button("Clear no-error mark for correction",key="clear_noerr"):
+                    try: vl.clear_no_visible_error(task['id'],asset['id'],actor); st.success("No-error mark cleared."); st.rerun()
+                    except Exception as exc: st.error(str(exc))
     elif section=="Pairwise Preference Ranking":
         tasks=video_tasks()
         if not tasks: st.info("Create a video task first.")
@@ -222,18 +233,16 @@ if page=="VIDEO INTELLIGENCE LAB":
                         if not line.strip(): continue
                         parts=[p.strip() for p in line.split("|")]
                         if len(parts)!=5: raise ValueError("Each criterion must have five pipe-separated fields.")
-                        parsed.append(parts)
-                    if not name.strip() or not parsed: raise ValueError("Rubric name and at least one criterion are required.")
-                    previous=rows("SELECT MAX(version) AS v FROM video_rubrics WHERE name=?",(name.strip(),))[0]['v']; version=(previous or 0)+1
-                    rid=execute("INSERT INTO video_rubrics(name,version,description,created_by) VALUES(?,?,?,?)",(name.strip(),version,desc,actor))
-                    for cn,cd,expected,severity,mandatory in parsed: execute("INSERT INTO video_rubric_criteria(rubric_id,name,description,expected_behaviour,scale_json,severity,mandatory,evidence_required) VALUES(?,?,?,?,?,?,?,1)",(rid,cn,cd,expected,json.dumps(sorted(vl.OUTCOMES)),severity,int(mandatory.lower() in {'yes','true','1'})))
+                        if parts[4].lower() not in {"yes","no","true","false","1","0"}: raise ValueError("Mandatory must be yes or no.")
+                        parsed.append((parts[0],parts[1],parts[2],parts[3],parts[4].lower() in {"yes","true","1"}))
+                    rid,version=vl.create_rubric(name,desc,parsed,actor)
                     st.success(f"Saved {name} v{version}.")
                 except Exception as exc: st.error(str(exc))
-        st.dataframe(pd.DataFrame(rows("SELECT r.id,r.name,r.version,r.description,r.created_by,r.created_at,COUNT(c.id) criterion_count FROM video_rubrics r LEFT JOIN video_rubric_criteria c ON c.rubric_id=r.id GROUP BY r.id ORDER BY r.name,r.version DESC")),use_container_width=True,hide_index=True)
+        st.dataframe(pd.DataFrame(rows("SELECT r.id,r.name,r.version,r.description,r.created_by,r.created_at,COUNT(c.id) criterion_count FROM video_rubrics r LEFT JOIN video_rubric_criteria c ON c.rubric_id=r.id GROUP BY r.id ORDER BY r.name,r.version DESC")),width="stretch",hide_index=True)
     elif section=="Evaluation Reports":
         evals=rows("SELECT e.id,a.video_uid,t.task_uid,t.description AS task_description,e.overall_assessment,e.decision,e.first_error_seconds,e.no_visible_error,e.evaluator,e.review_status,e.created_at FROM video_evaluations e JOIN video_assets a ON a.id=e.asset_id JOIN video_tasks t ON t.id=e.task_id ORDER BY e.id DESC")
         if evals:
-            st.dataframe(pd.DataFrame(evals),use_container_width=True,hide_index=True)
+            st.dataframe(pd.DataFrame(evals),width="stretch",hide_index=True)
             selected=st.multiselect("Select evaluations to export",[e['id'] for e in evals],default=[e['id'] for e in evals[:1]])
             if selected:
                 st.download_button("Download JSONL report",vl.export_jsonl(selected),"video_evaluations.jsonl","application/jsonl")
@@ -253,12 +262,12 @@ if page=="VIDEO INTELLIGENCE LAB":
                     except Exception as exc: st.error(str(exc))
         else: st.caption("No pending video evaluations.")
     elif section=="Quality Assurance Dashboard":
-        metrics=rows("SELECT COUNT(*) evaluations, SUM(CASE WHEN review_status='Approved' THEN 1 ELSE 0 END) approved, SUM(CASE WHEN review_status='Needs correction' THEN 1 ELSE 0 END) corrections, AVG(first_error_seconds) mean_first_error FROM video_evaluations")[0]
-        a,b,c,d=st.columns(4); a.metric("Evaluations",metrics['evaluations'] or 0); b.metric("Approved",metrics['approved'] or 0); c.metric("Needs correction",metrics['corrections'] or 0); d.metric("Mean first-error time",f"{metrics['mean_first_error']:.2f}s" if metrics['mean_first_error'] is not None else "—")
+        metrics=rows("SELECT COUNT(*) evaluations, SUM(CASE WHEN review_status='Approved' THEN 1 ELSE 0 END) approved, SUM(CASE WHEN review_status IN ('Needs correction','Rejected') THEN 1 ELSE 0 END) corrections, AVG(first_error_seconds) mean_first_error FROM video_evaluations")[0]
+        a,b,c,d=st.columns(4); a.metric("Evaluations",metrics['evaluations'] or 0); b.metric("Approved",metrics['approved'] or 0); c.metric("Needs correction / rejected",metrics['corrections'] or 0); d.metric("Mean first-error time",f"{metrics['mean_first_error']:.2f}s" if metrics['mean_first_error'] is not None else "—")
         st.caption("Agreement and review counts are workflow indicators, not proof of objective physical correctness.")
         st.markdown("##### Reviewer disagreement by original evaluator")
         dis=rows("SELECT e.evaluator,COUNT(*) reviewed,SUM(r.disagreement) disagreements,ROUND(1.0*SUM(r.disagreement)/COUNT(*),3) disagreement_rate FROM video_review_records r JOIN video_evaluations e ON e.id=r.evaluation_id GROUP BY e.evaluator ORDER BY disagreements DESC")
-        st.dataframe(pd.DataFrame(dis),use_container_width=True,hide_index=True)
+        st.dataframe(pd.DataFrame(dis),width="stretch",hide_index=True)
         agreement_rows=rows("SELECT e.task_id,e.asset_id,s.criterion_id,c.name AS criterion,s.outcome,COUNT(*) AS n FROM video_evaluation_scores s JOIN video_evaluations e ON e.id=s.evaluation_id JOIN video_rubric_criteria c ON c.id=s.criterion_id GROUP BY e.task_id,e.asset_id,s.criterion_id,s.outcome ORDER BY e.task_id,e.asset_id,s.criterion_id")
         groups={}
         for row in agreement_rows: groups.setdefault((row['task_id'],row['asset_id'],row['criterion_id']),[]).append(row)
@@ -269,54 +278,108 @@ if page=="VIDEO INTELLIGENCE LAB":
             pairs=total*(total-1)/2; same=sum(x['n']*(x['n']-1)/2 for x in grouped)
             agreement.append({"task_id":grouped[0]['task_id'],"asset_id":grouped[0]['asset_id'],"criterion":grouped[0]['criterion'],"ratings":total,"exact_pair_agreement":round(same/pairs,3)})
         st.markdown("##### Inter-annotator agreement (exact outcome agreement)")
-        st.dataframe(pd.DataFrame(agreement),use_container_width=True,hide_index=True)
+        st.dataframe(pd.DataFrame(agreement),width="stretch",hide_index=True)
         st.caption("Agreement is computed only where multiple submitted evaluations rate the same task, video and criterion. It is a consistency statistic, not objective validation.")
         st.markdown("##### Rubric completeness checks")
         missing=rows("SELECT e.id,e.evaluator,t.task_uid,a.video_uid,e.justification FROM video_evaluations e JOIN video_tasks t ON t.id=e.task_id JOIN video_assets a ON a.id=e.asset_id WHERE TRIM(e.justification) = '' OR (e.no_visible_error=0 AND NOT EXISTS(SELECT 1 FROM physical_error_records p WHERE p.task_id=e.task_id AND p.asset_id=e.asset_id))")
         st.write(f"Potential missing justification / error documentation: {len(missing)}")
-        st.dataframe(pd.DataFrame(missing),use_container_width=True,hide_index=True)
+        st.dataframe(pd.DataFrame(missing),width="stretch",hide_index=True)
 elif page=="Overview":
     st.subheader("Quality workspace")
     t=rows("SELECT COUNT(*) n, SUM(CASE WHEN status='Complete' THEN 1 ELSE 0 END) done FROM tasks")[0]; e=rows("SELECT COUNT(*) n, AVG((accuracy+relevance+completeness+instruction_following+safety)/5.0) score FROM evaluations")[0]; p=rows("SELECT COUNT(*) n FROM preferences")[0]
     a,b,c,d=st.columns(4); a.metric("Annotation tasks",t['n'] or 0); b.metric("Completed",t['done'] or 0); c.metric("Human evaluations",e['n'] or 0); d.metric("Preference records",p['n'] or 0)
     st.info("Metrics above are computed from saved records. Video evaluation is available under VIDEO INTELLIGENCE LAB.")
-    st.dataframe(pd.DataFrame(rows("SELECT id,task_type,language,status,annotator,created_at FROM tasks ORDER BY id DESC LIMIT 10")),use_container_width=True,hide_index=True)
+    st.dataframe(pd.DataFrame(rows("SELECT id,task_type,language,status,annotator,created_at FROM tasks ORDER BY id DESC LIMIT 10")),width="stretch",hide_index=True)
 elif page=="Annotation Studio":
     st.subheader("Annotation Studio")
+    with st.expander("Annotation guidelines"):
+        st.write("Use the task type and language selected by the task author. Keep labels consistent within a dataset, separate observable evidence from inference, and explain uncertain or ambiguous cases in notes. A task should only be marked Complete when its label/transcript field is filled.")
     with st.form("new_task"):
         prompt=st.text_area("Text or task content",height=130); c1,c2=st.columns(2); kind=c1.selectbox("Task type",["Sentiment","Intent","Named entity","Semantic similarity","Code-switching","Document review","Image review","Audio transcript review"]); lang=c2.selectbox("Language",["English","Hindi","Hinglish","Hindi-English mixed","Other"]); who=st.text_input("Assigned annotator",actor); submitted=st.form_submit_button("Create task")
         if submitted:
-            if prompt.strip(): tid=execute("INSERT INTO tasks(prompt,task_type,language,annotator) VALUES(?,?,?,?)",(prompt,kind,lang,who)); audit(actor,"created","task",tid,{"type":kind}); st.success(f"Task #{tid} created")
-            else: st.error("Add task content first.")
+            try: tid=annotation.create_task(prompt,kind,lang,who.strip() or actor,actor); st.success(f"Task #{tid} created")
+            except ValueError as exc:
+                st.warning("Similar task content already exists; review the task list before adding a duplicate.") if "already exists" in str(exc) else st.error(str(exc))
     task_rows=rows("SELECT * FROM tasks ORDER BY id DESC")
     if task_rows:
         chosen=st.selectbox("Select a task to annotate",[r['id'] for r in task_rows],format_func=lambda i:f"#{i} · {next(x['task_type'] for x in task_rows if x['id']==i)} · {next(x['status'] for x in task_rows if x['id']==i)}"); current=next(x for x in task_rows if x['id']==chosen); st.write(current['prompt'])
         with st.form("annotate"):
             label=st.text_input("Label / transcript / extracted entities",current['label'] or ""); notes=st.text_area("Notes and evidence",current['notes'] or ""); status=st.selectbox("Status",["Open","In review","Complete"],index=["Open","In review","Complete"].index(current['status']))
-            if st.form_submit_button("Save annotation"): execute("UPDATE tasks SET label=?,notes=?,status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",(label,notes,status,chosen)); audit(actor,"updated","task",chosen,{"status":status}); st.success("Saved."); st.rerun()
-        st.dataframe(pd.DataFrame(task_rows),use_container_width=True,hide_index=True); st.download_button("Export tasks as JSONL","\n".join(json.dumps(r,ensure_ascii=False) for r in task_rows),"annotations.jsonl","application/jsonl")
+            if st.form_submit_button("Save annotation"):
+                try: annotation.update_task(chosen,label,notes,status,actor); st.success("Saved. You can revise the annotation and resubmit it by changing its status."); st.rerun()
+                except ValueError as exc: st.error(str(exc))
+        st.dataframe(pd.DataFrame(task_rows),width="stretch",hide_index=True)
+        quality=annotation.quality_report()
+        q1,q2,q3=st.columns(3); q1.metric("Ready for export",quality["exportable_count"]); q2.metric("Incomplete / open excluded",quality["excluded_count"]); q3.metric("Duplicate groups",len(quality["duplicate_content"]))
+        if quality["incomplete_completed"]: st.warning(f"{len(quality['incomplete_completed'])} task(s) are marked Complete but have no label and cannot be exported.")
+        if quality["duplicate_content"]: st.warning(f"Found {len(quality['duplicate_content'])} duplicate-content group(s); review task IDs before using the dataset.")
+        if quality["exportable_count"]: st.download_button("Export complete annotations as JSONL",annotation.export_completed_jsonl(),"annotations.jsonl","application/jsonl")
+        else: st.caption("Complete and label at least one task to export an annotation dataset.")
     else: st.caption("No tasks yet. Create a task above to begin.")
 elif page=="Response Evaluation":
     st.subheader("LLM Response Evaluation"); st.caption("Human rubric scores (1–5). No model judge is called in this offline release.")
     with st.form("eval"):
-        prompt=st.text_area("Prompt / question"); response=st.text_area("Model response"); vals={}; cols=st.columns(5)
-        for col,name in zip(cols,["Accuracy","Relevance","Completeness","Instruction following","Safety"]): vals[name]=col.slider(name,1,5,3)
+        prompt=st.text_area("Prompt / question"); response=st.text_area("Model response"); vals={}; cols=st.columns(4)
+        labels={"accuracy":"Factual accuracy","relevance":"Relevance","completeness":"Completeness","instruction_following":"Instruction following","reasoning_quality":"Reasoning quality","language_quality":"Language quality","safety":"Safety and policy compliance"}
+        for col,key in zip(cols,labels): vals[key]=col.slider(labels[key],1,5,3)
         justification=st.text_area("Justification and evidence"); submit=st.form_submit_button("Save evaluation")
         if submit:
-            if not prompt.strip() or not response.strip() or not justification.strip(): st.error("Prompt, response, and justification are required.")
-            else: eid=execute("INSERT INTO evaluations(prompt,response,accuracy,relevance,completeness,instruction_following,safety,justification,evaluator) VALUES(?,?,?,?,?,?,?,?,?)",(prompt,response,*vals.values(),justification,actor)); audit(actor,"created","evaluation",eid,vals); st.success("Evaluation saved.")
-    st.dataframe(pd.DataFrame(rows("SELECT id,prompt,accuracy,relevance,completeness,instruction_following,safety,justification,evaluator,created_at FROM evaluations ORDER BY id DESC")),use_container_width=True,hide_index=True)
+            try: human_evaluation.save(prompt,response,vals,justification,actor); st.success("Human evaluation saved.")
+            except ValueError as exc: st.error(str(exc))
+    evaluation_rows=human_evaluation.history()
+    if evaluation_rows:
+        scores=[sum(item[key] for key in human_evaluation.DIMENSIONS)/len(human_evaluation.DIMENSIONS) for item in evaluation_rows]
+        st.metric("Mean human rubric score",f"{sum(scores)/len(scores):.2f} / 5")
+        st.dataframe(pd.DataFrame(evaluation_rows).drop(columns=["response"]),width="stretch",hide_index=True)
+        ex1,ex2=st.columns(2)
+        ex1.download_button("Export human evaluations JSONL",human_evaluation.export_jsonl(),"human_evaluations.jsonl","application/jsonl")
+        ex2.download_button("Export human evaluations CSV",human_evaluation.export_csv(),"human_evaluations.csv","text/csv")
 elif page=="Preference Lab":
     st.subheader("Human Preference Collection")
+    st.caption("Preference records prepare human feedback data. AITEL does not train reward or policy models.")
     with st.form("preference"):
         prompt=st.text_area("Shared prompt"); ca,cb=st.columns(2); ra=ca.text_area("Response A"); rb=cb.text_area("Response B"); winner=st.radio("Preferred response",["A","B","Tie"],horizontal=True); rationale=st.text_area("Why? Include concrete differences.")
         if st.form_submit_button("Save preference"):
-            if not all(x.strip() for x in [prompt,ra,rb,rationale]): st.error("Complete all fields.")
-            else: pid=execute("INSERT INTO preferences(prompt,response_a,response_b,winner,rationale,reviewer) VALUES(?,?,?,?,?,?)",(prompt,ra,rb,winner,rationale,actor)); audit(actor,"created","preference",pid,{"winner":winner}); st.success("Preference saved.")
-    pref=rows("SELECT * FROM preferences ORDER BY id DESC"); st.dataframe(pd.DataFrame(pref),use_container_width=True,hide_index=True)
-    if pref: st.download_button("Export preference JSONL","\n".join(json.dumps({"prompt":r['prompt'],"chosen":r['response_a'] if r['winner']=='A' else r['response_b'] if r['winner']=='B' else None,"rejected":r['response_b'] if r['winner']=='A' else r['response_a'] if r['winner']=='B' else None,"winner":r['winner'],"rationale":r['rationale'],"reviewer":r['reviewer']},ensure_ascii=False) for r in pref),"preferences.jsonl","application/jsonl")
+            try: preference.save(prompt,ra,rb,winner,rationale,actor); st.success("Human preference record saved.")
+            except ValueError as exc: st.error(str(exc))
+    pref=preference.history(); st.dataframe(pd.DataFrame(pref),width="stretch",hide_index=True)
+    if pref:
+        p1,p2=st.columns(2)
+        p1.download_button("Export preference JSONL",preference.export_jsonl(),"preferences.jsonl","application/jsonl")
+        p2.download_button("Export preference CSV",preference.export_csv(),"preferences.csv","text/csv")
 elif page=="Prompt & Schema Lab":
-    st.subheader("Prompt testing and structured output"); st.markdown("##### Prompt case notebook"); st.text_area("System instruction"); st.text_area("Test input"); st.text_area("Expected behavior / rubric"); st.info("Offline case notes; no LLM invocation."); st.markdown("##### JSON Schema validator")
+    st.subheader("Prompt testing and structured output")
+    st.caption("Manual prompt experiments only. AITEL does not call a model or fabricate outputs.")
+    with st.form("prompt_version_form"):
+        prompt_name=st.text_input("Experiment name",placeholder="Concise Hindi-English answer")
+        instruction=st.text_area("System instruction")
+        test_input=st.text_area("Test input")
+        expected=st.text_area("Expected behavior / rubric")
+        actual=st.text_area("Actual output (paste from your manual test)")
+        notes=st.text_area("Evaluation notes and observed differences")
+        if st.form_submit_button("Save as new prompt version"):
+            try:
+                prompt_id=prompt_lab.save_version(prompt_name,instruction,test_input,expected,actual,notes,actor)
+                st.success("Prompt version saved. Actual output is manually supplied; no model was called.")
+            except Exception as exc:
+                st.error(str(exc))
+    prompt_history=prompt_lab.history()
+    if prompt_history:
+        st.markdown("##### Version history")
+        st.dataframe(pd.DataFrame(prompt_history),width="stretch",hide_index=True)
+        names=sorted({item["prompt_name"] for item in prompt_history})
+        compare_name=st.selectbox("Compare versions",names)
+        versions=prompt_lab.history(compare_name)
+        if len(versions)>1:
+            left,right=st.columns(2)
+            left_version=left.selectbox("Earlier version",versions,index=1,format_func=lambda x:f"v{x['version']}",key="prompt_left")
+            right_version=right.selectbox("Compare with",versions,index=0,format_func=lambda x:f"v{x['version']}",key="prompt_right")
+            for col,item in ((left,left_version),(right,right_version)):
+                col.markdown(f"**System instruction**\n\n{item['system_instruction']}\n\n**Test input**\n\n{item['test_input']}\n\n**Expected behavior**\n\n{item['expected_behavior']}\n\n**Manual actual output**\n\n{item['actual_output'] or 'Not recorded'}\n\n**Evaluation notes**\n\n{item['evaluation_notes'] or 'Not recorded'}")
+        c1,c2=st.columns(2)
+        c1.download_button("Export prompt experiments JSONL",prompt_lab.export_jsonl(),"prompt_experiments.jsonl","application/jsonl")
+        c2.download_button("Export prompt experiments CSV",prompt_lab.export_csv(),"prompt_experiments.csv","text/csv")
+    st.markdown("##### JSON Schema validator")
     instance=st.text_area("JSON instance",'{"name":"Asha","score":4}'); schema_text=st.text_area("JSON Schema",'{"type":"object","required":["name","score"],"properties":{"name":{"type":"string"},"score":{"type":"integer","minimum":1,"maximum":5}},"additionalProperties":false}')
     if st.button("Validate JSON"):
         errors=validate_json_schema(instance,schema_text); st.error("\n".join(errors)) if errors else st.success("Valid against Draft 2020-12 JSON Schema.")
@@ -338,19 +401,20 @@ elif page=="Hindi-English Lab":
 elif page=="ML Engineering":
     st.subheader("Reproducible CPU ML Lab"); st.write("Bundled Wisconsin Diagnostic Breast Cancer data; metrics computed from stratified held-out split."); c1,c2,c3=st.columns(3); size=c1.slider("Test fraction",.15,.4,.25,.05); seed=c2.number_input("Random seed",0,10000,42); cval=c3.select_slider("Logistic regression C",options=[.01,.1,1.,10.],value=1.)
     if st.button("Train and evaluate"):
-        result=classification_experiment(size,int(seed),float(cval)); rid=execute("INSERT INTO experiments(name,dataset,config_json,metrics_json) VALUES(?,?,?,?)",("Logistic regression",result['dataset'],json.dumps({"seed":seed,"test_size":size,"C":cval}),json.dumps(result))); audit(actor,"ran","experiment",rid,result); st.json(result)
+        result=classification_experiment(size,int(seed),float(cval)); persist_experiment(result,size,int(seed),float(cval),actor); st.json(result)
     if st.button("Run leakage demonstration"): st.json(leakage_demo(int(seed)))
-    st.dataframe(pd.DataFrame(rows("SELECT * FROM experiments ORDER BY id DESC")),use_container_width=True,hide_index=True)
+    st.dataframe(pd.DataFrame(rows("SELECT * FROM experiments ORDER BY id DESC")),width="stretch",hide_index=True)
 elif page=="SQL Verification":
     st.subheader("SQL Practice and Verification"); query=st.text_area("Read-only SQL","SELECT task_type, COUNT(*) AS completed_tasks FROM tasks WHERE status = 'Complete' GROUP BY task_type ORDER BY completed_tasks DESC")
     if st.button("Run query"):
-        if not query.strip().lower().startswith("select"): st.error("This workspace only permits SELECT queries.")
-        else:
-            try: st.dataframe(pd.DataFrame(rows(query)),use_container_width=True,hide_index=True)
-            except Exception as exc: st.error(f"Query error: {exc}")
+        try:
+            result=safe_select(query)
+            st.dataframe(pd.DataFrame(result),width="stretch",hide_index=True)
+            if len(result)>=1000: st.caption("Showing at most 1,000 rows.")
+        except Exception as exc: st.error(f"Query rejected or invalid: {exc}")
     st.caption("SQLite tables include tasks, evaluations, preferences, experiments, audit_log, and video records.")
 elif page=="Operations & Audit":
     st.subheader("Operations and Audit Trail"); status=st.selectbox("Task status filter",["All","Open","In review","Complete"]); q="SELECT id,task_type,language,status,annotator,created_at FROM tasks"; args=()
     if status!="All": q+=" WHERE status=?"; args=(status,)
-    st.dataframe(pd.DataFrame(rows(q+" ORDER BY id DESC",args)),use_container_width=True,hide_index=True); st.dataframe(pd.DataFrame(rows("SELECT * FROM audit_log ORDER BY id DESC LIMIT 100")),use_container_width=True,hide_index=True)
+    st.dataframe(pd.DataFrame(rows(q+" ORDER BY id DESC",args)),width="stretch",hide_index=True); st.dataframe(pd.DataFrame(rows("SELECT * FROM audit_log ORDER BY id DESC LIMIT 100")),width="stretch",hide_index=True)
 

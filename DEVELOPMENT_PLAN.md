@@ -39,3 +39,46 @@ Before calling a release public-ready, add end-to-end UI workflows, verify deplo
 - Replaced video-section dropdown with a wrap-friendly workflow pill row.
 - Applied a light gradient canvas, indigo sidebar, coral action color, teal/violet accents, rounded metrics/forms, and a compact branded hero header.
 - Navigation smoke checks passed for all eight video sections and grouped Evaluation modules. Full regression suite remains 9/9 passing.
+
+## Technical rectification — 2026-12-16
+
+### Audit checklist and findings
+
+- [x] Inspected repository files, application pages, service modules, schemas, tests, configuration, and module documentation.
+- [x] Confirmed implemented versus planned claims in README and architecture docs; revised outdated statements after changes.
+- [x] Traced Streamlit pages to SQLite services and video persistence; identified direct SQL in the UI and several multi-connection write sequences.
+- [x] Reviewed upload paths, identity labeling, SQL execution, schema validation, evaluator/reviewer validation, and metric provenance.
+- [x] Backed up the ignored local SQLite file to `work/aitel-before-rectification.db.bak` before migration-capable schema changes. The backup is a workspace safety copy and is not committed.
+
+### Changes made
+
+- Added bounded, SQLite-authorizer-protected SELECT execution for the SQL exercise. It denies writes, schema reads, PRAGMA, attach/detach, unknown tables, and multi-statement execution; caps display at 1,000 rows and applies an instruction budget.
+- Added indexes, a `prompt_versions` table, database path configuration, busy timeout, and additive `evaluations` migration. Historic rows retain their old values and receive default 3/5 for newly added reasoning and language dimensions.
+- Expanded human response evaluation to seven explicit dimensions with range/required-field validation, transactionally written audit records, summary, history, JSONL and CSV export.
+- Added immutable manual prompt versions, compare view, manual actual-output/evaluation fields, and JSONL/CSV exports. This remains provider-free; no model output is generated.
+- Improved annotation completion validation, added exact duplicate warning and on-screen guidance, and preserved correction/resubmission via status updates.
+- Improved video evidence path checks, category/severity and evaluation decision checks, contradictory error/no-error handling, reviewer separation/comments, distinct rejection status, additive indexes, rubric validation, and transactions for key task/rubric/evaluation/review/preference writes and corresponding audits.
+- Expanded the CPU classification run with training-partition 5-fold validation, held-out precision/recall, confusion matrix, coefficient ranking, and train/test accuracy gap. Preprocessing stays inside the training pipeline.
+- Hardened Draft 2020-12 schema error handling and updated README, architecture, environment example, and video schema documentation.
+
+### Remaining scope
+
+This is still an educational prototype. There is no real login/authorization, general-purpose reviewer adjudication for annotation tasks, model-provider integration, automatic video reasoning, durable hosted storage, browser-driven real upload test, regression or general model comparison/tuning lab, arbitrary-dataset leakage detector, comprehensive user dataset validation, or production security review. See this module status table and README's known limits.
+
+| Module | Before rectification | After rectification | Verification | Status |
+|---|---|---|---|---|
+| Annotation Studio | Basic task lifecycle, free-form labels, no duplicate signal or completion guard | Completion requires label; exact duplicate warning and guidelines; status allows correction/resubmission | Core workflow tests; AppTest | Partially Complete |
+| LLM Evaluation | Five human rating dimensions, no CSV or reasoning/language dimensions | Seven transparent human criteria, validation, mean summary, history, JSONL/CSV | Validation, persistence, export tests; AppTest | Complete |
+| Preference Lab | A/B and tie capture, JSONL only | Human preference semantics preserved; JSONL/CSV export | Existing workflow test; AppTest | Partially Complete |
+| Prompt Lab | Unsaved note fields only | Immutable prompt versions, compare, manual expected/actual notes, JSONL/CSV | Version persistence and exports tests; AppTest | Partially Complete |
+| Video Intelligence | Broad workflow, but weak path/review validation and split writes | Evidence path, task relation, timestamp, rubric, reviewer validation; transactional core writes | Video service tests, rollback test, exports; AppTest | Partially Complete |
+| ML Engineering | Stratified holdout, pipeline, accuracy/F1/AUC | Adds training-only 5-fold CV, precision/recall, confusion matrix, coefficient ranking, train/test gap | Reproducibility test and actual computed metrics | Partially Complete |
+| SQL Lab | Prefix-only SELECT check | SQLite authorizer, known-table allowlist, read-only single statement, instruction and row limits | Dangerous-query rejection tests; AppTest | Complete |
+| Data Validation | JSON Schema validation, exceptions could escape on bad schema | Draft 2020-12 schema validation errors surfaced; transcript metrics remain manual | Valid/invalid schema tests | Partially Complete |
+| Database | Basic SQLite connection/foreign-key handling; no indexes/migration | Busy timeout, indexes, additive evaluation migration, prompt schema, transaction utilities, backup | Legacy migration, integrity and rollback tests | Partially Complete |
+| Security | SQL UI guard weak; demo identity could be mistaken for auth; video evidence path unchecked | SQL authorizer and evidence path checks; UI identity explicitly labeled; video upload constraints retained | SQL adversarial cases and evidence path test | Partially Complete |
+| Testing | Nine milestone tests; no comprehensive page sweep | 27 automated tests, compilation, 17-view AppTest and prior HTTP health/root checks | Tests, compile, AppTest and dependency check rerun; HTTP smoke test is from the prior pass | Partially Complete |
+
+### Verification log
+
+Independent final review: compilation passed; 27/27 unittest cases passed; 17/17 workspace views rendered without exceptions; `pip check` and `git diff --check` passed. The HTTP health/root 200 result is from the preceding rectification pass and was not rerun here. The exact scope and limits are in `VIDEO_EVALUATION_TEST_REPORT.md` and `PUBLISHING_CHECKLIST.md`.

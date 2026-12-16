@@ -2,7 +2,7 @@
 
 **Run date:** 2026-12-16  
 **Environment:** Windows, Python 3.12, Streamlit 1.68, OpenCV 4.14, SQLite  
-**Result:** 9 tests passed; source compilation passed; Streamlit initial page and all eight Video Intelligence Lab sections rendered with zero app exceptions.
+**Initial video milestone result:** 9 tests passed. This is retained as historical context; latest rectification verification is below.
 
 ## Automated coverage
 
@@ -17,6 +17,24 @@
 | Preference quality | Pairwise preference requires two task-associated clips, valid choice, positive weights, and justification with event time (except insufficient-evidence choice) |
 | Reports | JSONL and CSV report exports generated and include scores, errors, reviews, and associated preferences |
 | Existing modules | Four existing core tests pass alongside five video tests |
+
+## Latest technical rectification verification
+
+**Environment:** Windows, Python 3.12, `.venv312`, scikit-learn in the installed supported range, SQLite temporary test databases.
+
+- `python -m compileall -q app.py aitel tests`: passed.
+- `.venv312\\Scripts\\python.exe -m unittest discover -s tests -v`: **27 tests passed** on the final independent review run. Coverage includes legacy migration preservation, database integrity/indexes, SQL authorizer attacks and execution limits, annotation quality and export, preference ties, seven-score evaluation, prompt history/export, ML reproducibility and atomic persistence, video evidence path and exact-frame validation, reviewer separation, rubric versioning, and task transaction rollback.
+- Streamlit `AppTest`: **17 workspace views rendered; zero app exceptions**.
+- Headless Streamlit server: health endpoint returned `200 / ok`; app root returned HTTP 200.
+- `.venv312\\Scripts\\python.exe -m compileall -q app.py aitel tests`: passed on the final review run.
+- `pip check`: passed; no broken requirements.
+- `git diff --check`: passed. Git reported only expected LF-to-CRLF conversion notices for modified text files.
+- Secret-pattern scan: previously clean; `.env.example` contains only the local database path and the app does not load it automatically. No API keys are required or committed.
+- The final MP4 fixture is rejected by its container signature check before decoding; no decoder diagnostic is expected for that fixture.
+
+The 17-view UI sweep uses Streamlit's AppTest harness; it is not a full browser automation run and does not simulate file selection/upload in a browser. The local headless startup was rerun in this independent pass using a disposable database: health returned `200 / ok` and the app root returned HTTP 200.
+
+AppTest emits Streamlit's standard `missing ScriptRunContext` notice when run in bare test mode; it did not produce app exceptions. The invalid MP4 decoder test emits OpenCV's expected `moov atom not found` diagnostic while rejecting the fixture.
 
 Test command: `.venv312\Scripts\python.exe -m unittest discover -s tests -v`
 

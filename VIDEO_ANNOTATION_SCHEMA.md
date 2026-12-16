@@ -18,7 +18,11 @@ A rubric version owns criteria with name, description, expected behavior, allowe
 
 ## Evaluation
 
-Task/video/rubric references, overall human assessment, first error timestamp (nullable), no-visible-error flag, decision, written justification, evaluator, review status, timestamp. Errors/events/annotations and reviewer records are joined into reports.
+Task/video/rubric references, overall human assessment, first error timestamp (nullable), no-visible-error flag, decision, written justification, evaluator, review status, timestamp. Evaluation requires a complete set of rubric scores; a recorded earliest error must agree with the error evidence. Errors/events/annotations and reviewer records are joined into reports.
+
+## Evidence path rules
+
+Event, note, and physical error evidence must be a saved JPEG within the application's dedicated video evidence directory. The reference is checked before persistence to reject missing files and paths outside that directory.
 
 ## Preference record
 

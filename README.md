@@ -1,76 +1,59 @@
 # AITEL — AI Training, Evaluation & Intelligence Laboratory
 
-AITEL is a local-first practical lab for annotation, human LLM evaluation, preference-data preparation, prompt cases, structured-output checks, Hindi-English transcript scoring, SQL practice, and reproducible CPU ML experiments.
+AITEL is a local-first Streamlit lab for human annotation and evaluation, preference-data preparation, manual prompt experiments, structured-output validation, Hindi-English transcript scoring, read-only SQL practice, CPU-friendly ML exercises, and video evidence review.
 
-**Current release status: functional first milestone, not production-ready.** It is an engineering demonstration, not evidence of employment experience. Preference records prepare human feedback data; no reward model or RLHF training is claimed. No model inference is performed in the offline release.
+**Status:** educational prototype. It is not production-ready and has no real authentication or authorization. The sidebar identity is a record label only. Human scores are not model-generated; preference records do not mean RLHF training; physical plausibility findings are human judgments. No paid model APIs are called.
 
-## Run locally (Windows)
+**Release:** AITEL v1.1 – Technical Rectification Release. See [CHANGELOG.md](CHANGELOG.md) and the [publishing checklist](PUBLISHING_CHECKLIST.md).
 
-1. Install Python 3.12.
-2. In this folder, create an environment and install dependencies:
+## Run locally on Windows
 
-   ```powershell
-   py -3.12 -m venv .venv
-   .\.venv\Scripts\Activate.ps1
-   pip install -r requirements.txt
-   streamlit run app.py
-   ```
+Use Python 3.12. The repository requires Streamlit 1.62 or newer because its wrapped pill navigation uses `st.pills(wrap=True)`:
 
-3. The app opens in a browser. SQLite data is saved to `aitel.db` beside `app.py`.
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+streamlit run app.py
+```
 
-Core functions work offline. Copy `.env.example` to `.env` only if configuring future integrations; do not add secrets to Git. No API keys are needed for current modules.
+By default SQLite is stored at `aitel.db` in this folder. Set `AITEL_DATABASE_PATH` to select a different database file. `.env.example` documents local settings; the app does not load `.env` automatically. No credentials are needed for current features.
 
-## Implemented workflows
+## Current workflows
 
-- Create, assign, label, review, complete, inspect and JSONL-export annotation tasks. Schemas/categories cover sentiment, intent, entities, similarity, code-switching, document/image/audio review.
-- Save human scores for accuracy, relevance, completeness, instruction following and safety with evidence notes.
-- Save pairwise human preferences and export preference JSONL. Ties are retained with null chosen/rejected fields.
-- Validate JSON data against Draft 2020-12 JSON Schema.
-- Compare reference and candidate transcript using calculated WER/CER edit distance for Hindi, English, or Hinglish text. Recognition is not simulated.
-- Run a stratified train/test logistic regression with train-only preprocessing on scikit-learn's bundled Wisconsin diagnostic dataset; persist configuration and actual metrics.
-- Run a synthetic data leakage exercise, inspect saved records, run read-only SQL, and review audit events.
-- Dashboard metrics derive from records in the local database; empty state is zero.
+- **Annotation Studio:** create and assign text tasks, add labels and evidence notes, move tasks through Open / In review / Complete, check likely duplicates, and export JSONL. Completion requires a label or transcript.
+- **Response Evaluation:** record human scores for factual accuracy, relevance, completeness, instruction following, reasoning quality, language quality, and safety/policy compliance (each 1–5), with written evidence. History exports to JSONL and CSV.
+- **Preference Lab:** collect A/B, tie, or winner judgments with a rationale; exports preserve ties with null chosen/rejected fields in JSONL and CSV. This prepares feedback data only.
+- **Prompt & Schema Lab:** save manual prompt experiment versions with expected and manually pasted actual output, compare versions, export JSONL/CSV, and validate JSON against Draft 2020-12 JSON Schema. There is no LLM provider call.
+- **Hindi-English Lab:** calculate word error rate and character error rate from manually supplied reference and candidate transcripts; no speech recognition is simulated.
+- **ML Engineering:** use scikit-learn's bundled Wisconsin Diagnostic Breast Cancer dataset; stratified train/test split, train-only preprocessing pipeline, five-fold cross-validation on the training partition, held-out accuracy/precision/recall/F1/ROC-AUC, confusion matrix, coefficient ranking, train/test accuracy gap, and a synthetic leakage demonstration. Metrics are computed at runtime and are illustrative, not deployment claims.
+- **SQL Verification:** execute bounded, read-only SELECT queries over known application tables. SQLite's authorizer blocks writes, schema access, PRAGMA, attach/detach, and multiple statements; result display is capped at 1,000 rows.
+- **Video Intelligence:** validate/decode MP4 uploads, extract metadata and frames, associate continuations with tasks, record timestamped human events/errors and evidence, submit versioned rubric evaluations and preferences, review submissions, and export JSON/JSONL/CSV reports. Human review does not automate physical reasoning.
+- **Operations:** inspect tasks and recent audit records.
 
-## Data and reproducibility
+## Database and media
 
-The classification workflow uses `sklearn.datasets.load_breast_cancer` (Wisconsin Diagnostic Breast Cancer, UCI; bundled with scikit-learn), stratified split, deterministic seed, imputation/scaling within a training pipeline, and accuracy/F1/ROC AUC. The UI labels these as held-out illustrative metrics. Leakage data is generated locally from a fixed seed and is explicitly synthetic. No user activity or benchmark result is pre-populated.
+SQLite connections enable foreign keys and a 15-second busy timeout. Additive schema changes preserve existing evaluation rows and default the two new evaluation dimensions to 3. A local database backup was created before applying the migration in this workspace. SQLite transactions now keep key video task creation, evaluation submission, review, rubric creation, and audit records together. Uploaded video and evidence files are stored separately from the database. Identical videos are deduplicated by SHA-256.
 
-## Deployment
+Local SQLite and media files are not durable storage for a public hosted app. Streamlit Community Cloud's filesystem can reset, and AITEL has no multi-user access controls. Public visitors share the app's temporary workspace; only upload non-sensitive demo material. Each MP4 is capped at 200 MB, 10 minutes, and 33 megapixels. Production use needs durable database/object storage, authenticated users, authorization, upload quotas, retention controls, migration management, and backups.
 
-The project can be hosted on Streamlit Community Cloud for a single-user demonstration by pointing it at `app.py` and `requirements.txt`. Current storage is local SQLite; hosted ephemeral storage is not durable. For durable or multi-user deployment, migrate to PostgreSQL, add authentication/authorization, migrations, secrets management and backups. Do not describe the current build as production-ready.
+## Test and verify
 
-## Practical interview demonstration
+```powershell
+\.venv\Scripts\python.exe -m compileall -q app.py aitel tests
+\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
 
-1. Create two annotation tasks, one English and one Hinglish; complete one and leave one in review.
-2. Score a sample answer and explain each 1–5 rating using specific evidence.
-3. Compare two candidate answers, include a tie example, and download preference JSONL. Explain this is preference data preparation, not reward-model training.
-4. Validate both a valid and invalid JSON object against the schema.
-5. Paste a gold Hindi-English transcript and a candidate with one changed word; show computed WER/CER.
-6. Run the ML experiment with a fixed seed, then change the seed or test fraction and inspect saved configurations.
-7. Run the leakage exercise and explain why fitting preprocessing before the split contaminates evaluation.
-8. Run a SELECT query and inspect the audit trail.
+Tests use temporary SQLite databases and generated local video clips; generated clips are test fixtures, not benchmark data. Streamlit AppTest smoke checks exercise all workspace views. Run counts and any warnings are recorded in `DEVELOPMENT_PLAN.md` and `VIDEO_EVALUATION_TEST_REPORT.md`.
 
-## Known limitations
+## Known limits and next work
 
-No authentication, real role enforcement, reviewer workflow, disagreement adjudication, dataset versioning, file/media upload, LLM judge/provider, prompt version persistence, agent sandbox, actual speech recognition, OCR, RAG/vector store, red-team benchmark, PyTorch/XGBoost training, cross-validation or automated test suite yet. See `DEVELOPMENT_PLAN.md`. A user name field is not access control. This build has not been independently security reviewed.
+- No user login, authorization, or real role enforcement.
+- Reviewer feedback/correction exists for video evaluations, but not as a general multi-review annotation workflow.
+- Prompt testing is manual; no model outputs are generated or scored by an LLM.
+- Video speed control uses browser-native playback. Upload and review flows have service tests, but no automated real-browser upload test.
+- ML currently provides classification, not regression, model comparison, or a hyperparameter search. Cross-validation, coefficient ranking, and a train/test accuracy gap are present; no leakage detector for arbitrary user datasets exists.
+- SQL is restricted by SQLite's authorizer and progress budget; it remains an educational query surface, not a database security boundary for hostile multi-user access.
+- No remote model APIs, ASR, OCR, RAG, automatic physical reasoning, PyTorch/XGBoost training, durable cloud media, or production security review.
 
-## Video Intelligence Lab
-
-The integrated VIDEO INTELLIGENCE LAB supports MP4 upload (200 MB per file), OpenCV metadata and thumbnail extraction, task templates, continuation pairing, video inspection, frame-index-aligned evidence capture, event/note annotation, physical error records, versioned human rubrics, evaluation submission, pairwise preferences, reviewer decisions, quality summaries, and JSON/JSONL/CSV reports. Media lives under `media/videos/`; the existing shared SQLite database stores paths and measured metadata. The default rubric includes contact, event ordering, continuity, motion, gravity, collision, hand/gripper interaction, state transitions, completion and scene stability.
-
-The lab records human observations. It does not automatically judge contact, gravity, collisions or physical correctness. Upload genuine task videos to demonstrate; built-in scenario templates contain no fabricated clips or observations. See `VIDEO_INTELLIGENCE_ARCHITECTURE.md`, `VIDEO_EVALUATION_GUIDELINES.md`, `VIDEO_ANNOTATION_SCHEMA.md`, and `VIDEO_EVALUATION_TEST_REPORT.md`.
-
-### Video evaluator interview walkthrough
-
-1. Upload two valid continuations of the same scene.
-2. Create one task, set a shared starting point, add expected event order, and assign anonymous A/B labels.
-3. Inspect a continuation, step to a frame and record visible contact/lift/release events with evidence.
-4. Create a physical error at the earliest visibly inconsistent frame; compare its expected and observed event.
-5. Complete every rubric criterion. Use Not observable when the clip does not show enough evidence.
-6. Compare the two continuations and justify the preference with a specific timestamp.
-7. Submit, have a second reviewer approve or request a correction, then export JSONL and CSV.
-8. Explain that all findings are human judgments and reviewer agreement measures consistency only.
-
-### Interface refresh
-
-The workspace now uses grouped, wrap-friendly pill navigation and a compact contextual submenu, with a light gradient background, indigo workspace rail, coral action buttons, teal/violet accents, and clearer metric cards. The navigation adapts by workspace and the video workflow uses a direct section switcher.
+For the component map, schema details, and development roadmap, see [ARCHITECTURE.md](ARCHITECTURE.md), [DEVELOPMENT_PLAN.md](DEVELOPMENT_PLAN.md), and the [Video Intelligence documentation](VIDEO_INTELLIGENCE_ARCHITECTURE.md).

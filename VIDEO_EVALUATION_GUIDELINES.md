@@ -32,4 +32,4 @@ Compare only continuations associated with the same task/start point. Review phy
 
 ## Review and agreement
 
-Reviewers may approve, reject, or request corrections. Preserve reviewer correction text and disagreement status. Agreement rates indicate process consistency only; they do not establish objective physical correctness.
+Reviewers may approve, reject, or request corrections. A review must use a different demo identity from the original evaluator and include a correction reason when requesting changes or rejecting. The UI identity is only a label; it does not authenticate the reviewer. Submitted evaluations and review history are retained; a corrected evaluation is added as a new record. Agreement rates indicate process consistency only; they do not establish objective physical correctness.
