@@ -26,3 +26,10 @@ temp/
 *.db-wal
 *.mp4
 *.jpg
+*.jpeg
+*.png
+*.webm
+*.mov
+*.avi
+*.wav
+*.mp3

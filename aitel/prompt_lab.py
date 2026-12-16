@@ -7,6 +7,7 @@ import json
 from typing import Any
 
 from aitel.db import connection, rows, audit_in
+from aitel.csv_safety import safe_csv_rows
 
 
 def save_version(name: str, system_instruction: str, test_input: str,
@@ -45,5 +46,5 @@ def export_csv() -> str:
               "actual_output", "evaluation_notes", "created_by", "created_at"]
     writer = csv.DictWriter(output, fieldnames=fields)
     writer.writeheader()
-    writer.writerows({key: item.get(key) for key in fields} for item in items)
+    writer.writerows(safe_csv_rows({key: item.get(key) for key in fields} for item in items))
     return output.getvalue()

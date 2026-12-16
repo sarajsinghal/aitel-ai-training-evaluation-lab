@@ -1,5 +1,74 @@
 # AITEL release history
 
+## AITEL v2.0.0 — Final UI and Intelligence Dashboard
+
+- Reorganized the existing navigation into clear, grouped workspaces and applied a consistent light/dark Streamlit theme across the app.
+- Added the AITEL Intelligence Dashboard as the landing page, with eight database-backed metrics and sections for human and automated evaluation, real annotation quality, Hindi-English reviews, training operations, model benchmarking, RAG, trends, and audit activity.
+- Kept human and automated evaluation results separate, excluded synthetic annotation examples from production-style agreement metrics, and show benchmark regression only for compatible comparisons.
+- Dashboard queries are read-only, reuse existing module services, and avoid creating reviewer/profile records. The empty state uses actual zero counts; trends require multiple saved dates.
+- Updated dashboard tests, application accessibility descriptions, README, architecture, development plan, and release checklist. No provider calls are part of the dashboard.
+- This is an educational prototype. Authentication, authorization, durable hosted storage, and isolated public-user data are not provided.
+
+## AITEL v2.0 targeted technical audit corrections (local)
+
+- Regression reports now pair valid scores by test-case ID, report matched and unmatched counts, label unscored cases as unknown, and mark incompatible dataset, prompt, score-scale, or scoring-configuration comparisons inconclusive. Benchmark reports use the newest valid automated evaluation while retaining evaluation history.
+- Annotation agreement is separated by guideline version; records without guideline references and cross-version pairs are excluded and reported.
+- Added a shared CSV spreadsheet-formula sanitizer to CSV exports. Numeric values remain numeric; database values and JSONL exports are unchanged.
+- Added additive schema version 6 triggers for cross-parent consistency and historical benchmark evaluations. The migration is transactional and does not rebuild tables or weaken uniqueness constraints.
+- Verification: 78/78 tests passed; 34/34 Streamlit navigation views rendered; compilation passed; current local database row counts were unchanged by migration, `integrity_check=ok`, and no foreign-key violations were found. No provider requests, staging, commit, push, or deployment were performed.
+- See [PHASE5_BENCHMARKING.md](PHASE5_BENCHMARKING.md) for methodology and known schema limitations.
+
+## AITEL v2.0 Phase 5 — Advanced model evaluation and benchmarking (local implementation)
+
+- Added a provider-neutral response contract, retained Parallel's fixed web-grounded `parallel` model, added an optional OpenAI Responses adapter using the existing SDK dependency, manual response imports, and test-only mocks.
+- Added benchmark profiles and case metadata to immutable Golden Dataset versions, including twelve categories, optional references, expected behavior, difficulty, tags, rule checks, and provenance.
+- Added version-pinned benchmark runs, exact case/prompt snapshots, response attempts, manual retries for failed cases, provider/model/request/usage/citation metadata, and duplicate success protection.
+- Reused existing human evaluation and Phase 2 automated findings; added separately labeled deterministic sentence-count, keyword, length, and JSON Schema checks.
+- Added multi-run model comparison, prompt versions, descriptive regression reports, category summaries, coverage/sample warnings, failure analysis, JSONL/CSV reports, and manual-context RAG reviews with retrieval/generation scores separated.
+- Added additive SQLite schema version 5. Provider API calls are explicit UI actions; automated tests use mocks. No provider request, commit, push, or deployment was performed.
+- See [PHASE5_BENCHMARKING.md](PHASE5_BENCHMARKING.md) for configuration, methodology, metric interpretation, and limitations.
+
+## AITEL v2.0 Phase 4 — Training operations and evaluator quality (local implementation)
+
+- Added operations dashboard with saved annotation, evaluator, QC, calibration, provenance, and error data.
+- Added evaluator labels, assignments, workflow completion hooks, feedback, reference-based quality reports, and sample-size warnings. Names are not authenticated accounts and volume is not a quality score.
+- Added provenance-aware golden datasets with immutable approved versions, draft cloning, comparison, archival, and exports. Synthetic-containing versions are demo-only and excluded from production accuracy.
+- Added blinded calibration attempts pinned to dataset versions, with feedback only after complete submission.
+- Added deterministic QC checks, human flags, correction requests and approval guards, audit history, and evidence-derived error analysis.
+- Added additive schema at SQLite `user_version=4`; golden answer-key tables are excluded from the SQL practice allowlist.
+- See [PHASE4_OPERATIONS.md](PHASE4_OPERATIONS.md) for metric definitions and limits.
+
+## AITEL v2.0 Phase 3 — Annotation and language quality (local implementation)
+
+- Added Annotation Quality Studio with shared examples, versioned guidelines and annotation corrections, ambiguity/error tags, evidence, disagreement review, separate adjudication/reference labels, and JSONL/CSV exports.
+- Added exact agreement and Cohen's kappa over real completed pairs from two distinct annotators only. Synthetic portfolio sample decisions are excluded; small samples, label imbalance, degenerate kappa, and over-annotated examples are disclosed.
+- Added a 32-example synthetic portfolio with guideline summaries, reference labels, two illustrative decisions/rationales, disagreement flags, adjudicated results, and four anonymized fictional support conversations. Import is idempotent and creates examples only, not fake annotation records.
+- Added persisted Hindi-English quality reviews with ten human-scored criteria, evidence, correction text and error categories; examples cover formal Hindi, conversational Hindi, and Hinglish without prescribing one dialect.
+- Added nine-dimension human customer-support response evaluation with evidence for each criterion and detailed JSON/JSONL/CSV exports. No real customer records or company-policy claims are included.
+- Added a record-based Quality Dashboard and automated service tests. The Phase 3 views do not call an external API.
+
+## AITEL v2.0 Phase 2 — Automated Evaluation (local implementation)
+
+- Added a two-stage evaluation workspace: structured claim extraction, user review/correction, then explicit claim-verification and response-quality requests.
+- Added additive run, claim, citation-assessment, and one-day verification-cache tables; automated scores remain separate from human records.
+- Reused the Parallel Responses API with JSON Schema outputs. Automated judgments are labeled provider-assisted and not independent; no other provider or live API test was used.
+- Added six provider-assisted observable-quality scores and a deterministic factual-accuracy score based only on conclusive claim verdicts. Partial support counts as one half; unsupported, contradicted, and unverifiable claims remain separately reported.
+- Added traceable reports, claim and evaluation JSONL, evaluation and human-comparison CSV, dashboard metrics, and mocked offline tests.
+- Citation source assessments are restricted to URLs actually annotated by the Parallel API. Source existence/accessibility is not independently checked, and provider source classifications are unverified judgments.
+
+## AITEL v2.0 Phase 1 – Parallel Responses API
+
+### Added
+
+- Modular Parallel provider adapter using the official OpenAI Python SDK and Responses API, fixed `parallel` model, configurable reasoning effort, bounded timeout, no automatic retries, normalized citations/usage, and categorized safe errors.
+- Parallel AI Playground for real provider requests, status, citations, metadata, and an unavailable-key state with no simulated fallback.
+- Additive `parallel_responses` SQLite table with request-ID deduplication, successful response history, audit entries, and JSONL/CSV exports. API keys are never stored.
+- Saved-response integration with the existing seven-criterion human evaluation workflow; no automatic scoring.
+- Mocked provider/persistence tests and an opt-in real connection smoke script.
+- Fixed the real connection-check script import path for the documented project-root invocation. The one live low-effort verification request reached Parallel and was rejected as unauthenticated; no successful provider response was fabricated or stored.
+- Added an additive `evaluations.parallel_response_id` foreign key, citation-aware evaluation review, explicit unanswered score choices with shared 1–5 anchors, duplicate prevention for linked evaluations, linked evaluation history, and tests for exports and database integrity. AITEL does not validate citation content automatically.
+- Follow-up live evidence from the user showed a successful real Parallel response and saved history after the earlier unauthenticated test; no live human scores were submitted by the assistant.
+
 ## AITEL v1.1 – Technical Rectification Release
 
 **Date:** 2026-12-16

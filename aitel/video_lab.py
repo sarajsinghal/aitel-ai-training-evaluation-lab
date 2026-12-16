@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from aitel.db import connection, execute, rows, audit, audit_in
+from aitel.csv_safety import safe_csv_row
+from aitel.training_ops import complete_assignment_in
 
 MEDIA_ROOT = Path(__file__).resolve().parent.parent / "media" / "videos"
 MAX_VIDEO_BYTES = 200 * 1024 * 1024
@@ -267,6 +269,7 @@ def save_evaluation(task_id:int,asset_id:int,rubric_id:int,overall:str,first_err
         for cid,(outcome,evidence) in scores.items(): c.execute("INSERT INTO video_evaluation_scores(evaluation_id,criterion_id,outcome,evidence) VALUES(?,?,?,?)",(eid,cid,outcome,evidence.strip()))
         if no_error: c.execute("INSERT OR IGNORE INTO video_no_error_records(task_id,asset_id,annotator) VALUES(?,?,?)",(task_id,asset_id,evaluator.strip()))
         audit_in(c,evaluator,"submitted","video_evaluation",eid,{"decision":decision,"first_error":first_error,"no_visible_error":no_error})
+        complete_assignment_in(c,evaluator,"video_task",task_id)
     return eid
 
 def save_preference(task_id:int,a:int,b:int,choice:str,weights:dict[str,float],justification:str,evidence_timestamp:float,evaluator:str)->int:
@@ -281,6 +284,7 @@ def save_preference(task_id:int,a:int,b:int,choice:str,weights:dict[str,float],j
     with connection() as c:
         cur=c.execute("INSERT INTO video_preference_pairs(task_id,asset_a_id,asset_b_id,choice,weights_json,justification,evidence_timestamp,evaluator) VALUES(?,?,?,?,?,?,?,?)",(task_id,a,b,choice,json.dumps(weights),justification.strip(),evidence_timestamp,evaluator.strip()))
         pid=int(cur.lastrowid); audit_in(c,evaluator,"created","video_preference",pid,{"choice":choice})
+        complete_assignment_in(c,evaluator,"video_task",task_id)
     return pid
 
 def add_review(evaluation_id:int,reviewer:str,decision:str,correction:str,notes:str)->int:
@@ -296,6 +300,8 @@ def add_review(evaluation_id:int,reviewer:str,decision:str,correction:str,notes:
         rid=int(cur.lastrowid)
         c.execute("UPDATE video_evaluations SET review_status=? WHERE id=?",("Approved" if decision=="Approve" else "Rejected" if decision=="Reject" else "Needs correction",evaluation_id))
         audit_in(c,reviewer,"reviewed","video_evaluation",evaluation_id,{"decision":decision,"correction":correction})
+        task=c.execute("SELECT task_id FROM video_evaluations WHERE id=?",(evaluation_id,)).fetchone()
+        if task:complete_assignment_in(c,reviewer,"video_task",int(task["task_id"]))
     return rid
 
 def mark_no_visible_error(task_id:int,asset_id:int,annotator:str)->None:
@@ -344,5 +350,5 @@ def export_csv(evaluation_ids:list[int])->str:
     buf=io.StringIO(); fields=["id","video_uid","task_uid","task_description","scenario","overall_assessment","decision","first_error_seconds","no_visible_error","justification","evaluator","review_status","scores","errors","preferences"]
     writer=csv.DictWriter(buf,fieldnames=fields); writer.writeheader()
     for eid in evaluation_ids:
-        r=report(eid); r['scores']=json.dumps(r['scores'],ensure_ascii=False); r['errors']=json.dumps(r['errors'],ensure_ascii=False); r['preferences']=json.dumps(r['preferences'],ensure_ascii=False); writer.writerow({k:r.get(k) for k in fields})
+        r=report(eid); r['scores']=json.dumps(r['scores'],ensure_ascii=False); r['errors']=json.dumps(r['errors'],ensure_ascii=False); r['preferences']=json.dumps(r['preferences'],ensure_ascii=False); writer.writerow(safe_csv_row({k:r.get(k) for k in fields}))
     return buf.getvalue()

@@ -7,6 +7,8 @@ import json
 from typing import Any
 
 from aitel.db import connection, rows, audit_in
+from aitel.csv_safety import safe_csv_rows
+from aitel.training_ops import complete_assignment_in
 
 
 def save(prompt: str, response_a: str, response_b: str, winner: str,
@@ -20,6 +22,7 @@ def save(prompt: str, response_a: str, response_b: str, winner: str,
                          (prompt.strip(),response_a.strip(),response_b.strip(),winner,rationale.strip(),reviewer.strip()))
         record_id=int(cursor.lastrowid)
         audit_in(c,reviewer.strip(),"created","preference",record_id,{"winner":winner})
+        complete_assignment_in(c,reviewer.strip(),"preference",record_id)
     return record_id
 
 
@@ -45,5 +48,5 @@ def export_jsonl() -> str:
 def export_csv() -> str:
     output=io.StringIO(); records=export_records()
     fields=list(records[0]) if records else ["prompt","chosen","rejected","winner","response_a","response_b","rationale","reviewer","created_at"]
-    writer=csv.DictWriter(output,fieldnames=fields); writer.writeheader(); writer.writerows(records)
+    writer=csv.DictWriter(output,fieldnames=fields); writer.writeheader(); writer.writerows(safe_csv_rows(records))
     return output.getvalue()

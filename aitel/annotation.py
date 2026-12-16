@@ -6,6 +6,7 @@ from collections import defaultdict
 from typing import Any
 
 from aitel.db import rows, connection, audit_in
+from aitel.training_ops import complete_assignment_in
 
 TASK_TYPES={"Sentiment","Intent","Named entity","Semantic similarity","Code-switching","Document review","Image review","Audio transcript review"}
 LANGUAGES={"English","Hindi","Hinglish","Hindi-English mixed","Other"}
@@ -32,6 +33,7 @@ def update_task(task_id:int,label:str,notes:str,status:str,actor:str)->None:
         cursor=c.execute("UPDATE tasks SET label=?,notes=?,status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",(label.strip(),notes.strip(),status,task_id))
         if cursor.rowcount!=1: raise ValueError("Task not found.")
         audit_in(c,actor.strip(),"updated","task",task_id,{"status":status})
+        if status=="Complete":complete_assignment_in(c,actor.strip(),"legacy_task",task_id)
 
 
 def quality_report() -> dict[str, Any]:

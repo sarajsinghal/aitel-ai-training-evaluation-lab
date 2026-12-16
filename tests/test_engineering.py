@@ -60,6 +60,8 @@ class EngineeringTests(unittest.TestCase):
         db.init_db()
         row=db.rows("SELECT reasoning_quality,language_quality,justification FROM evaluations")[0]
         self.assertEqual((row["reasoning_quality"],row["language_quality"],row["justification"]),(3,3,"evidence"))
+        migrated=db.rows("SELECT parallel_response_id FROM evaluations")[0]
+        self.assertIsNone(migrated["parallel_response_id"])
 
     def test_prompt_versions_persist_and_export(self):
         first = prompt_lab.save_version("test", "instruction one", "input", "expected", "actual one", "notes", "demo")
