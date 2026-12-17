@@ -1,54 +1,62 @@
-# AITEL architecture
+# AITEL Architecture (v2.1.0)
 
-AITEL is a single-process Streamlit application with SQLite persistence. The UI and navigation live in `app.py`; service logic is split into the `aitel` package. Offline workflows need no network credentials. Optional Parallel and OpenAI benchmark adapters read configured environment variables or Streamlit secrets.
+AITEL is a single-process Python and Streamlit platform backed by SQLite (`user_version = 6`), native ECharts visualizations, and modular backend services under `aitel/`.
 
-## Components
+## High-level component flow
 
-- `aitel/db.py`: SQLite connection lifecycle, foreign-key enforcement, additive schema creation/migration, indexes, parameterized read/write helpers, audit helpers, and bounded read-only SQL execution via SQLite's authorizer.
-- `aitel/evaluation.py`: validated seven-criterion human ratings, optional foreign-key linkage to Parallel responses, duplicate prevention for linked reviews, joined evaluation history, transactional audit, and JSONL/CSV exports with request association.
-- `aitel/automated_evaluation.py`: separate, user-triggered Parallel-assisted evaluation; schema-constrained claim extraction, editable review stage, sequential claim verification, citation URL filtering, deterministic factuality metrics, observable quality rubric, comparison, cache and exports. Automated output never overwrites human scores.
-- `aitel/quality_studio.py`: additive shared-example workflow with immutable guideline versions, per-annotator annotation versions, real-only two-review agreement and kappa, disagreements, adjudication, dashboard data, and portfolio exports.
-- `aitel/language_studio.py`: validated human Hindi-English/translation review, criterion evidence, correction and issue tags, history, summaries, and JSONL/CSV exports.
-- `aitel/support_eval.py`: nine-criterion evidence-backed review of bundled anonymized synthetic customer-support cases and traceable reports/exports.
-- `aitel/providers/base.py` and `aitel/providers/benchmark_adapters.py`: provider-neutral completion contract, normalized response shape, manual imports, and test-only mock.
-- `aitel/providers/parallel_provider.py`: OpenAI SDK adapter for Parallel's Responses API; fixed web-grounded `parallel` model, safe error categories, citations and usage.
-- `aitel/providers/openai_provider.py`: optional OpenAI Responses adapter using the existing SDK dependency and exact user-supplied model identifiers.
-- `aitel/parallel_lab.py`: deduplicated provider-response persistence, retrieval, and JSONL/CSV exports.
-- `aitel/annotation.py`: duplicate/content checks, annotation lifecycle validation, transactional task/audit updates, quality summaries, and completed-only JSONL export.
-- `aitel/preference.py`: validated A/B/tie human preference records, transactional audit, JSONL and CSV exports.
-- `aitel/prompt_lab.py`: immutable prompt-version records, manual evaluation fields, history, JSONL and CSV exports.
-- `aitel/validation.py`: Draft 2020-12 JSON parsing, schema validation, and instance validation.
-- `aitel/ml_lab.py`: stratified classification experiment with preprocessing inside a scikit-learn pipeline, train-partition cross-validation, held-out metrics, confusion matrix, coefficient ranking, and a synthetic leakage teaching example.
-- `aitel/video_lab.py`: video decoding/metadata/evidence handling, video-specific schema, transactional task/evaluation/review/rubric writes, human annotation services, timestamps, preference records, reports, and exports.
-- `aitel/training_ops.py`: evaluator attribution labels, assignments, workflow completion hooks, feedback, and evidence-based performance summaries.
-- `aitel/golden_datasets.py`: provenance-aware reference datasets, immutable approved versions, draft cloning, comparison, archive, and exports.
-- `aitel/calibration.py`: version-pinned blinded attempts, complete-answer submission, and post-submission scoring/feedback.
-- `aitel/quality_control.py`: deterministic checks, human flags, source inspection, correction workflows, and audited actions.
-- `aitel/error_analysis.py` / `aitel/operations_dashboard.py`: derived error events and aggregate counts based only on saved records.
-- `aitel/benchmarking.py`: version-pinned dataset cases, prompt versions, response attempts, provider execution/import, human/automated/rule integration, comparison, regression, failure events, and CSV/JSONL run reports.
-- `aitel/rag_evaluation.py`: human RAG review with retrieval and generated-answer dimensions stored separately.
-- `aitel/executive_dashboard.py`: read-only aggregate queries for the landing dashboard. It reuses existing quality, language and RAG services, avoids profile registration or other writes, excludes synthetic quality examples from production-style counts, and bounds recent activity and trend history.
-- `app.py`: grouped sidebar navigation and dashboard presentation. Dashboard charts are derived from saved rows and incompatible benchmark configurations remain separate or inconclusive.
-- `tests/`: unittest coverage for core workflows, SQL safety, prompt/evaluation persistence, additive schema migration, ML reproducibility, video media and timestamp rules, reviews, and exports.
+```text
++-------------------------------------------------------------------+
+| app.py (st.navigation shell, chrome CSS, top bar, sidebar footer) |
++---------------------------------+---------------------------------+
+                                  | dispatches one of 35 st.Page routes
+                                  v
++-------------------------------------------------------------------+
+| app_pages/<slug>.py (35 thin route wrappers)                      |
++---------------------------------+---------------------------------+
+                                  | calls render_page(route)
+                                  v
++---------------------------------+---------------------------------+
+| aitel/workspace_pages.py        | aitel/dashboard_ui.py           |
+| (35 workspace renderers +       | (theme tokens, KPI grids,       |
+|  8 nested Video Lab workflows)  |  ECharts specs, Overview tabs)  |
++----------------+----------------+----------------+----------------+
+                 |                                 |
+                 v                                 v
++-------------------------------------------------------------------+
+| aitel/ service modules (evaluation, automated_evaluation,         |
+| quality_studio, language_studio, benchmarking, rag_evaluation,    |
+| video_lab, training_ops, golden_datasets, calibration, ml_lab...) |
++----------------+---------------------------------+----------------+
+                 |                                 |
+                 v                                 v
++----------------------------------+  +-----------------------------+
+| aitel/db.py (SQLite v6, FK=ON,   |  | aitel/providers/            |
+|  48 tables, 31 indexes, 18 trig, |  | (Parallel & OpenAI SDKs,    |
+|  read-only SQL authorizer)       |  |  explicitly triggered only) |
++----------------------------------+  +-----------------------------+
+```
 
-## Data model
+## UI & navigation layer
 
-Core tables: `tasks`, `evaluations`, `preferences`, `experiments`, `audit_log`, `prompt_versions`, and `parallel_responses`. `evaluations.parallel_response_id` is a nullable foreign key, preserving manual evaluation while associating provider-backed reviews. Phase 2 adds automated evaluation, claim, citation assessment, and cache tables. Phase 3 adds `annotation_guidelines`, `quality_examples`, `quality_annotations`, `quality_adjudications`, `language_reviews`, and `support_evaluations`; these are additive. Phase 4 adds evaluator profiles/assignments/feedback, golden dataset versions/examples, calibration attempts/responses, and quality flags/actions. Phase 5 adds benchmark profiles linked to Golden versions, immutable prompt versions, run and case snapshots, response attempts, rule-based result records, and RAG review records. Human benchmark reviews reuse `evaluations` with additive evidence and case-link fields; automated benchmark reviews reuse linked Phase 2 records. Golden reference and calibration answer-key tables are excluded from the read-only SQL practice allowlist. The bundled synthetic portfolio lives in a JSON file and is imported idempotently as example records only; its sample decisions are not inserted as actual annotation records. Video tables: `video_assets`, `video_tasks`, `video_task_assets`, `video_events`, `video_annotations`, `physical_error_records`, `video_rubrics`, `video_rubric_criteria`, `video_evaluations`, `video_evaluation_scores`, `video_preference_pairs`, `video_review_records`, and `video_no_error_records`.
+- **`app.py`**: Minimal entrypoint (~65 lines). Initializes SQLite and video tables (`init_db()`, `vl.init_video_db()`), mounts the brand SVG (`aitel/assets/aitel_logo.svg`), registers all `35` `st.Page` instances grouped across `9` sections via `st.navigation(..., position="sidebar", expanded=True)`, injects shell/responsive CSS (`inject_shell_chrome()`), renders sidebar attribution/DB footer (`Reviewer label`, `v2.1.0 · db · SQLite v6`), renders the top breadcrumb & telemetry bar (`render_top_bar()`), and runs the active page.
+- **`app_pages/*.py`**: `35` thin, declarative route wrappers mapping clean URL slugs (e.g., `overview`, `hindi_english_quality_studio`, `annotation_quality_studio`, `automated_evaluation`, `model_benchmarking`, `video_intelligence_lab`) to `aitel.workspace_pages.render_page(route)`. Supports native Streamlit bookmarking and `AppTest.switch_page()`.
+- **`aitel/dashboard_ui.py`**: Shared presentation system providing runtime `theme_tokens()` matched to `.streamlit/config.toml` (`[theme.dark]` and `[theme.light]`), `inject_shell_chrome()`, `render_top_bar()`, `kpi_grid()`, `data_table()`, `empty_state()`, `status_badge()`, theme-aware ECharts builders (`build_bar_chart_option`, `build_grouped_bar_chart_option`, `build_trend_chart_option`), the redesigned two-tier Overview dashboard (`render_overview_dashboard()`), and `render_settings_page()`.
+- **`aitel/workspace_pages.py`**: Holds `NAV_ITEMS` (canonical route, label, section, slug, and Material icon metadata) and `render_page()` covering all 34 non-Overview workspaces plus the 8 nested pill-driven workflows in `VIDEO INTELLIGENCE LAB`.
 
-Foreign keys are enabled on each connection. Useful status, time, and join indexes are created. `PRAGMA user_version` is set to 6. Initialization adds `reasoning_quality`, `language_quality`, nullable `parallel_response_id`, and benchmark evaluation metadata to older `evaluations` tables if absent; existing columns and data remain intact. Version 6 installs additive triggers for benchmark run/version/profile consistency, historical evaluation links, calibration response/version consistency, rule response/case consistency, automated claim/evaluation consistency, adjudication/example consistency, and RAG case/version consistency. The legacy `evaluations.benchmark_run_case_id` column uses insert/update validation triggers plus a parent-delete guard because adding a SQLite foreign key would require rebuilding that table. Polymorphic evaluator assignment and quality-flag references remain application-validated; a future normalized target-link migration would be needed for native foreign keys. No existing records are rewritten or uniqueness constraints weakened.
+## Service modules
 
-Multi-step annotation, human evaluation, preference, prompt version, video task, rubric, evaluation, review, and audit writes use one database transaction. Video upload validates and writes media before recording metadata; database insertion and upload audit are atomic, and failures remove newly written media. Uploads use generated asset names, decoder validation, byte limits, and SHA-256 duplicate detection. Evidence paths must resolve to JPEG files inside the dedicated evidence folder.
+- **`aitel/executive_dashboard.py`**: Read-only aggregate metrics for the Overview dashboard; preserves real vs. synthetic demo exclusion and zero side-effect writes.
+- **`aitel/evaluation.py` & `aitel/automated_evaluation.py`**: Separate human 7-criterion rubric ratings (`evaluations`) and staged Parallel-assisted claim extraction, editable claim review, verification, citation source assessments, deterministic accuracy ratio, and human-vs-automated comparison.
+- **`aitel/quality_studio.py`**: Immutable guideline versions, per-annotator versioned labels/corrections, real-only agreement/Cohen's kappa grouped by guideline version, 7-stage `example_workflow_status()`, `reviewer_quality_summary()`, adjudication persistence, and synthetic 32-example portfolio isolation.
+- **`aitel/language_studio.py` & `aitel/support_eval.py`**: Structured bilingual Hindi-English quality assessment (task config, source/corrections, 10 core + 2 optional dimensions, dialect-neutral control flags, severity, unweighted arithmetic mean, JSONL/CSV-safe exports) and synthetic customer-support rubric evaluation.
+- **`aitel/benchmarking.py` & `aitel/rag_evaluation.py`**: Version-pinned benchmark datasets (`benchmark_profiles`, `golden_dataset_versions`), immutable prompt versions, run/case snapshots, provider/manual collection, method-isolated comparisons (human vs. automated vs. deterministic rules), regression compatibility checks, failure analysis, and separated RAG retrieval vs. generation reviews.
+- **`aitel/video_lab.py`**: MP4 validation (`200 MB`, `10 min`, `33 MP`, `.mp4` `ftyp`), SHA-256 deduplication, OpenCV frame/metadata extraction, frame-canonicalized evidence JPEGs, timestamped events/errors, versioned rubrics, pairwise preferences, QA metrics, and exports. See [VIDEO_INTELLIGENCE_ARCHITECTURE.md](VIDEO_INTELLIGENCE_ARCHITECTURE.md).
+- **`aitel/ml_lab.py`, `aitel/prompt_lab.py`, `aitel/validation.py`, `aitel/annotation.py`, `aitel/preference.py`, `aitel/training_ops.py`, `aitel/golden_datasets.py`, `aitel/calibration.py`, `aitel/quality_control.py`, `aitel/error_analysis.py`, `aitel/operations_dashboard.py`**: Supporting training, ML, schema, and operations workflows.
+- **`aitel/providers/` & `aitel/parallel_lab.py`**: Provider-neutral completion contract (`base.py`, `benchmark_adapters.py`), OpenAI Responses adapter (`openai_provider.py`), and Parallel AI Responses adapter (`parallel_provider.py`, fixed `parallel` model, bounded timeout, no automatic retries, zero secret logging).
 
-The SQL exercise executes one SQLite statement under an authorizer that permits SELECT/read operations only against named application tables. It denies schema reads, pragmas, writes, and attachment actions, imposes a virtual-machine instruction budget, and returns at most 1,000 rows.
+## Database & integrity boundary (`aitel/db.py`)
 
-## Human judgment and identity limits
-
-The UI identity value only labels submissions. It is not authentication or authorization. Evaluation scores, pairwise choices, video reviews, and physical error records are attributed human input, not model output or ground truth. Video reviewer agreement is a consistency measure only.
-
-## Deployment boundary
-
-Only `parallel_provider.py` depends on Parallel Responses-specific structure. UI and persistence use normalized text, citation, metadata, usage, request ID, and status fields. The provider calls `/v1/responses` through OpenAI SDK with `base_url=https://api.parallel.ai/v1`, model `parallel`, and `reasoning.effort` in `low|medium|high`. Requests use a 120-second timeout and disable SDK retries. Keys come from `PARALLEL_API_KEY` in the process environment or Streamlit secrets and are never logged or stored. Human evaluation scores remain user-entered.
-
-The first controlled local test on 2026-12-16 was rejected as unauthenticated. A later user-provided screenshot showed a real response, citation, request ID, and saved history entry. Phase 2 uses Parallel JSON Schema constrained Responses for extraction, claim research, and six rubric judgments. Its research and evaluator are not independent. Source assessments are stored only for returned annotation URLs, but URL accessibility, authority, and citation support are not independently checked. Score and metric details are in `AUTOMATED_EVALUATION.md`.
-
-SQLite and media remain local to the process filesystem. Hosted storage is ephemeral and not shared reliably between multiple users or workers. The current deployment is suitable only for a non-sensitive demonstration. Durable storage, authenticated identities, permission checks, media retention, backups, and production security review are not implemented.
+- **Schema version 6:** `48` tables, `31` indexes, and `18` consistency triggers protecting parent-version relationships and historical benchmark evaluations without destructive rebuilds.
+- **Connection policy:** `PRAGMA foreign_keys=ON`, `15s` busy timeout, transactional multi-table writes (`audit_in`), and non-destructive additive startup checks (`init_db()`).
+- **Read-only SQL practice:** `safe_select()` attaches a SQLite authorizer allowing `SELECT`/`READ`/safe functions over approved tables only (golden answer-key and calibration tables excluded), enforces a progress-handler budget, and caps display at `1,000` rows.
+- **Deployment boundary:** Local SQLite (`aitel.db`) and `media/videos/` are single-node filesystem state and are not durable or user-isolated on Streamlit Community Cloud.

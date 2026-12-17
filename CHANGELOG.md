@@ -1,5 +1,15 @@
 # AITEL release history
 
+## AITEL v2.1.0 — Product UI Redesign & Workflow Usability
+
+- **Modular Navigation & Application Shell:** Split the monolithic `app.py` page switch into `app.py` (`st.navigation` grouped sidebar across 35 routes), `app_pages/` thin page wrappers, `aitel/workspace_pages.py`, and `aitel/dashboard_ui.py` with a product top header bar, breadcrumbs, provider/DB telemetry chips, and responsive dark/light theme support (`.streamlit/config.toml` and `aitel/assets/aitel_logo.svg`).
+- **Overview Dashboard Redesign:** Replaced uniform KPI rows with a two-tier telemetry hierarchy (4 primary hero cards + 4 secondary summary cards covering all 8 KPIs), 60/40 Activity Overview (`Activity trend · last 90 days` + `Recent audit activity`), slim theme-aware ECharts visualizations, empty-state cards instead of blank axes, and 3 domain tabs.
+- **Hindi-English Language Quality Studio:** Reorganized forms into Task configuration, Source content & Human correction (preferred translation, corrected transcript, comments), dialect/code-switching/transliteration quality-control toggles, 10 core + 2 optional rubric dimensions (`Terminology`, `Formatting`) with per-dimension explanation/error/comment fields, unweighted arithmetic `overall_score`, severity classification, filterable history, and interactive dimension scorecard charts.
+- **Annotation Quality Studio:** Added a compact 3-button portfolio action toolbar, real vs. demo scoping & task-type filters, live 7-stage independent review & adjudication workflow tracker (`example_workflow_status()`), and real-only `reviewer_quality_summary()` while keeping synthetic examples excluded from agreement statistics.
+- **AI Evaluation & Model Benchmarking:** Elevated criteria score breakdown charts above raw JSON in `Automated Evaluation`, added claim verdict filtering, wired `Human versus automated` CSV comparison exports, added Run Context strips and dataset/prompt comparability badges in `Model Comparison` & `Regression Testing`, added failure category breakdowns, and fixed `ML Engineering` held-out/CV metric key alignment (`cross_validation.accuracy_mean`, `top_standardized_coefficients`).
+- **Video Intelligence & Security Documentation:** Grouped Dataset Manager upload/template actions and report exports side-by-side, added an explicit `Storage, privacy, and production deployment requirements` panel documenting unisolated prototype media storage honestly, and retained all 8 Video Intelligence workflows unchanged.
+- **Responsive Mobile/Tablet Fixes & Testing:** Added responsive CSS rules for tablet dataframes (`<= 1024px`) and mobile horizontal button rows (`<= 640px`), preserved SQLite schema `user_version = 6`, and expanded automated coverage to `88` tests (`tests/test_app_ui.py`, `tests/test_phase3_quality.py`).
+
 ## AITEL v2.0.0 — Final UI and Intelligence Dashboard
 
 - Reorganized the existing navigation into clear, grouped workspaces and applied a consistent light/dark Streamlit theme across the app.

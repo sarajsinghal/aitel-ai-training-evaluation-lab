@@ -12,12 +12,17 @@ venv*/
 *.sqlite3
 *.bak
 *.backup
+*.backup-*
 *.log
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
 .streamlit/secrets.toml
 /media/
+media/
+work/
+AITEL_v2.1.0_app.py
+AITEL_v2.1.0_phase2_dashboard.py
 tmp/
 temp/
 *.tmp

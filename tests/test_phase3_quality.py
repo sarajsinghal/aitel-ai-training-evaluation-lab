@@ -125,4 +125,51 @@ class Phase3Tests(unittest.TestCase):
             se.save(real,scores,{x:"e" for x in se.DIMENSIONS},"r","reviewer")
         self.assertIn("example_key",next(csv.DictReader(io.StringIO(se.export_csv()))))
 
+    def test_language_review_extended_metadata_unweighted_score_and_csv_safety(self):
+        scores={x:4 for x in ls.DIMENSIONS}
+        scores["meaning_preservation"]=5
+        scores["grammar"]=3
+        meta={
+            "task_config":{"task_type":"Translation","intended_audience":"Conversational / peer","domain":"Product / UI"},
+            "corrections":{"preferred_translation":"Please upload the file tomorrow.","corrected_transcript":"Kal file upload kar dena.","reviewer_comments":"Valid Hinglish register."},
+            "extra_scores":{"terminology":5,"formatting":4},
+            "dimension_details":{"meaning_preservation":{"explanation":"Accurate core meaning.","error_category":"None","comment":"Clear."}},
+            "severity":"None (style difference only)",
+            "quality_controls":[ls.QUALITY_CONTROL_FLAGS[0],ls.QUALITY_CONTROL_FLAGS[2]],
+        }
+        rid=ls.save("Hindi-English mixed-language","Hinglish","=SUM(A1)","Kal file upload kar dena, please.","",scores,["Dialect/style preference only"],{},"Acceptable Hinglish register; no meaning loss.","reviewer-hi",metadata=meta)
+        item=ls.history()[0]
+        self.assertEqual(item["id"],rid)
+        self.assertEqual(item["corrected_text"],"Please upload the file tomorrow.")
+        self.assertEqual(item["overall_score"],4.0)
+        self.assertEqual(item["extra_scores"],{"terminology":5,"formatting":4})
+        self.assertEqual(item["severity"],"None (style difference only)")
+        self.assertEqual(len(item["quality_controls"]),2)
+        self.assertEqual(ls.summary()["overall_mean"],4.0)
+        csv_text=ls.export_csv()
+        first_row=next(csv.DictReader(io.StringIO(csv_text)))
+        self.assertTrue(first_row["source_text"].startswith("'"))
+        with self.assertRaisesRegex(ValueError,"severity classification"):
+            ls.save("Hindi to English","Formal Hindi","a","b","",scores,[],{"grammar":"x"},"r","u",metadata={"severity":"Invalid"})
+
+    def test_reviewer_quality_summary_and_example_workflow_status_exclude_demo(self):
+        qs.import_demo_dataset()
+        guide=qs.create_guideline("Sentiment Rules","Sentiment annotation","English","Label explicit sentiment.",{"positive":"Good","negative":"Bad"},[],"lead")
+        ex=qs.create_example("Fast delivery, clear instructions.","Sentiment annotation","English","author")
+        st0=qs.example_workflow_status(ex)
+        self.assertEqual(st0["agreement_state"],"insufficient_reviews")
+        a1=qs.save_annotation(ex,"rev-one","positive",{},"","Fast delivery",False,[],guide)
+        self.assertEqual(qs.example_workflow_status(ex)["distinct_completed_annotators"],1)
+        b1=qs.save_annotation(ex,"rev-two","negative",{},"","Ambiguous",False,["label-boundary confusion"],guide)
+        st2=qs.example_workflow_status(ex)
+        self.assertEqual(st2["agreement_state"],"disagreement")
+        self.assertFalse(st2["adjudicated"])
+        qs.adjudicate(ex,a1,b1,"lead-adj","positive",{},"Clear favorable phrasing.")
+        self.assertTrue(qs.example_workflow_status(ex)["adjudicated"])
+        summary={r["reviewer"]:r for r in qs.reviewer_quality_summary()}
+        self.assertEqual(set(summary.keys()),{"rev-one","rev-two"})
+        self.assertEqual(summary["rev-one"]["agreement_rate"],0.0)
+        self.assertEqual(summary["rev-one"]["disagreement_rate"],1.0)
+        self.assertEqual(summary["rev-one"]["adjudications"],1)
+
 if __name__=="__main__": unittest.main()

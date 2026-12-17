@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 180 40" width="180" height="40" role="img" aria-label="AITEL">
+  <defs>
+    <linearGradient id="aitelMark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="4" width="32" height="32" rx="7" fill="url(#aitelMark)"/>
+  <path d="M18 11L25.5 28H21.7L20.1 24H15.9L14.3 28H10.5L18 11ZM16.9 21H19.1L18 17.8L16.9 21Z" fill="#FFFFFF"/>
+  <text x="44" y="26" font-family="system-ui,-apple-system,Segoe UI,Roboto,sans-serif" font-size="20" font-weight="700" letter-spacing="-0.5" fill="#6366F1">AITEL</text>
+</svg>
