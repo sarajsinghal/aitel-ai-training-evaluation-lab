@@ -1,3 +1,12 @@
+# AITEL development plan and progress
+
+## AITEL v2.1.0 — Shell redesign, workflow usability, and release remediation (2026-12-17)
+
+- **Completed:** Migrated application shell to grouped `st.navigation` across `app.py`, `35` `app_pages/*.py` wrappers, `aitel/dashboard_ui.py`, and `aitel/workspace_pages.py` with dual dark/light themes, top context bar, two-tier Overview telemetry, slim ECharts, and responsive layouts.
+- **Completed:** Upgraded prioritized workflows in **Hindi-English Quality Studio** (structured 4-section form, dialect/code-switching neutrality controls, 10+2 criteria, unweighted mean scorecard, filters), **Annotation Quality Studio** (3-button toolbar, scope/task filters, 7-stage progress tracker, real-only reviewer quality metrics), **AI Evaluation** (verdict filters, criteria charts, comparison CSV export), **Model Benchmarking** (run context strips, comparability badges, failure breakdowns), **ML Engineering** (`cross_validation.accuracy_mean` / `top_standardized_coefficients` fix), and **Video Intelligence** (honest storage/deployment requirements panel).
+- **Completed (Release remediation):** Tightened `requirements.txt` (`streamlit>=1.68,<2`), added `.gitattributes` (`* text=auto`), safeguarded backup/draft exclusions in `.gitignore`, stacked mobile toolbar buttons (`<= 640px`), and synced project documentation to v2.1.0 while keeping SQLite schema `user_version = 6` and records untouched.
+- **Remaining production-hardening requirements (separate future work, not implemented in prototype):** Multi-user authentication and RBAC, per-user isolated object storage (S3/GCS) and media quotas/deletion, containerized/sandboxed video decoding with malware scanning, durable PostgreSQL/managed migrations replacing local SQLite, automated browser file-upload tests, and independent human ground-truth validation pipelines beyond educational demos.
+
 ## AITEL v2.0.0 final UI and Intelligence Dashboard — 2026-12-17
 
 - Completed final UI modernization with grouped sidebar workspaces and consistent native Streamlit light/dark themes.
@@ -37,8 +46,6 @@
 - Added human Hindi-English language reviews for ten dimensions, explicit style/direction, evidence, issue categories and corrected text; added support-response reviews for nine evidence-backed dimensions using only anonymized synthetic support cases.
 - Added a record-based quality dashboard, auditable saves, additive SQLite tables, JSONL/CSV annotation and language/support exports, and detailed support reports.
 - Verification: full suite, AppTest, compilation, pip check, SQLite integrity, and foreign-key checks are run for this phase before completion. No live provider calls are part of Phase 3 workflows.
-
-## AITEL v2.0 Phase 2 — Automated evaluation (implemented locally)
 
 ## AITEL v2.0 Phase 2 — Automated evaluation (implemented locally)
 

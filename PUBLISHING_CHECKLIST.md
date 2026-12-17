@@ -1,4 +1,22 @@
-# AITEL v1.1 publishing checklist
+# AITEL release & publishing checklist
+
+## AITEL v2.1.0 release remediation verification
+
+**Previous audit baseline (2026-12-17):** Read-only audit verdict `READY AFTER MINOR FIXES` (`88/88` tests passed, `79/79` Python files compiled, `35/35` routes verified, `8/8` Video Intelligence workflows verified, `aitel.db` schema `v6`, `integrity_check = ok`, `foreign_key_check = []`, zero exposed secrets).
+
+| Check | Status | Evidence / notes |
+|---|---|---|
+| Navigation & workspace coverage | Passed (Audit Baseline) | `35/35` `st.Page` routes under `app_pages/` and `8/8` nested Video Intelligence sections passed `AppTest` navigation and live browser inspection (`stException = 0`). |
+| Automated tests (pre-remediation baseline) | Passed (`88/88`) | Executed with `python -B -m unittest discover -s tests -v` on disposable temporary DBs (`101.346s`), covering evaluation separation, synthetic demo exclusion, CSV safety, Hindi-English 10+2 rubric, regression/comparison, and secret non-disclosure. |
+| Database integrity & preservation | Passed | Read-only check confirmed `aitel.db` `PRAGMA user_version = 6`, `integrity_check = ok`, `foreign_key_check = []`, `48` tables, `31` indexes, `18` triggers, SHA-256 unchanged (`45A2C211FC16CDB2AFDB8FE75FBAE47B439EB0B3334E2DDB1FA560DEC0477134`). |
+| Dependency compatibility | Updated | `requirements.txt` updated to `streamlit>=1.68,<2` matching verified runtime (`Streamlit 1.68.0`, `st.grid`, `st.echarts_chart`, `[theme.dark]`/`[theme.light]`); `pip check` reported zero conflicts. |
+| Security & secret hygiene | Passed (with limits) | Zero real keys/tokens/PII in working tree or Git history; `.env` and `.streamlit/secrets.toml` excluded; provider errors and UI hide keys. Unauthenticated shared `media/videos/` and single-process SQLite caveats remain documented. |
+| GitHub repository hygiene | Remediated locally | Added `.gitattributes` (`* text=auto`) and `.gitignore` exclusions for `*.backup-*`, `work/`, `media/`, and draft files (`AITEL_v2.1.0_app.py`, `AITEL_v2.1.0_phase2_dashboard.py`) without deleting backups. |
+| Documentation alignment | Updated | Updated `README.md`, `ARCHITECTURE.md`, `CHANGELOG.md`, `DEVELOPMENT_PLAN.md`, and this checklist for v2.1.0 (`35` routes, modular shell, no local Windows paths). |
+| Mobile/tablet responsiveness | Remediated locally | Added `@media (max-width: 640px)` button-row stacking in `aitel/dashboard_ui.py` alongside tablet dataframe stacking (`<= 1024px`). |
+| GitHub push & Streamlit deployment | Not Executed | Waiting for explicit release approval before staging, committing, pushing to `main`, or deploying to Streamlit Community Cloud. |
+
+---
 
 ## AITEL v2.0.0 final UI and dashboard release
 

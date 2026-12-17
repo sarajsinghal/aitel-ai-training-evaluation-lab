@@ -276,3 +276,127 @@ def dashboard() -> dict[str,Any]:
     return {"example_count":len(examples_all),"annotated_examples":annotated,"completed_reviews":completed,"pending_reviews":pending,
             "demo_examples":rows("SELECT COUNT(*) AS n FROM quality_examples WHERE is_demo=1")[0]["n"],
             "agreement":agreement_report(),"adjudication_count":len(adjudications),"adjudication_outcomes":dict(outcomes)}
+
+
+def reviewer_quality_summary() -> list[dict[str, Any]]:
+    """Compute per-reviewer metrics over real (non-demo) records only."""
+    ann_rows = rows(
+        """SELECT a.example_id, a.annotator, a.status, a.version, a.guideline_id, a.primary_label
+           FROM quality_annotations a
+           JOIN quality_examples x ON x.id = a.example_id
+           WHERE x.is_demo = 0
+           ORDER BY a.example_id, a.annotator, a.version DESC"""
+    )
+    report = agreement_report()
+    by_example = defaultdict(list)
+    latest_completed = _latest_real_completed()
+    for r in latest_completed:
+        by_example[r["example_id"]].append(r)
+
+    stats: dict[str, dict[str, Any]] = {}
+    for row in ann_rows:
+        key = row["annotator"].strip().casefold()
+        slot = stats.setdefault(
+            key,
+            {
+                "reviewer": row["annotator"].strip(),
+                "completed_reviews": 0,
+                "draft_reviews": 0,
+                "correction_versions": 0,
+                "paired_examples": 0,
+                "agreements": 0,
+                "disagreements": 0,
+                "adjudications": 0,
+            },
+        )
+        if row["status"] == "complete":
+            slot["completed_reviews"] += 1
+        else:
+            slot["draft_reviews"] += 1
+        if int(row["version"]) > 1:
+            slot["correction_versions"] += 1
+
+    # Count paired agreements & disagreements strictly under matched guideline versions on real examples.
+    for _, items in by_example.items():
+        if len(items) != 2:
+            continue
+        a, b = items[0], items[1]
+        if a["guideline_id"] is None or b["guideline_id"] is None or a["guideline_id"] != b["guideline_id"]:
+            continue
+        agreed = a["primary_label"].strip().casefold() == b["primary_label"].strip().casefold()
+        for ann in (a, b):
+            key = ann["annotator"].strip().casefold()
+            if key in stats:
+                stats[key]["paired_examples"] += 1
+                if agreed:
+                    stats[key]["agreements"] += 1
+                else:
+                    stats[key]["disagreements"] += 1
+
+    for adj in adjudication_history():
+        for ann_id in (adj["annotation_a_id"], adj["annotation_b_id"]):
+            match = rows("SELECT annotator FROM quality_annotations WHERE id=?", (ann_id,))
+            if match:
+                key = match[0]["annotator"].strip().casefold()
+                if key in stats:
+                    stats[key]["adjudications"] += 1
+
+    out: list[dict[str, Any]] = []
+    for item in sorted(stats.values(), key=lambda x: (-x["completed_reviews"], x["reviewer"])):
+        paired = item["paired_examples"]
+        out.append(
+            {
+                **item,
+                "agreement_rate": round(item["agreements"] / paired, 3) if paired else None,
+                "disagreement_rate": round(item["disagreements"] / paired, 3) if paired else None,
+                "real_records_only": True,
+                "global_warnings": len(report["warnings"]),
+            }
+        )
+    return out
+
+
+def example_workflow_status(example_id: int) -> dict[str, Any]:
+    """Summarize progress through the 7-stage independent review & adjudication workflow."""
+    ex = rows("SELECT * FROM quality_examples WHERE id=?", (example_id,))
+    if not ex:
+        raise ValueError("Example not found.")
+    example = ex[0]
+    history = annotation_history(example_id)
+    latest_by_annotator: dict[str, dict[str, Any]] = {}
+    draft_count = 0
+    for item in history:
+        if item["status"] == "complete":
+            latest_by_annotator.setdefault(item["annotator"].strip().casefold(), item)
+        else:
+            draft_count += 1
+    completed = list(latest_by_annotator.values())
+    guideline_ids = {c["guideline_id"] for c in completed}
+    adjudications = rows("SELECT * FROM quality_adjudications WHERE example_id=? ORDER BY id DESC", (example_id,))
+    agreement_state = "insufficient_reviews"
+    if example["is_demo"]:
+        agreement_state = "synthetic_demo_excluded"
+    elif len(completed) >= 2:
+        first_two = completed[:2]
+        if any(c["guideline_id"] is None for c in first_two):
+            agreement_state = "unlinked_guideline"
+        elif first_two[0]["guideline_id"] != first_two[1]["guideline_id"]:
+            agreement_state = "guideline_mismatch"
+        elif first_two[0]["primary_label"].strip().casefold() == first_two[1]["primary_label"].strip().casefold():
+            agreement_state = "exact_agreement"
+        else:
+            agreement_state = "disagreement"
+
+    return {
+        "example_id": example_id,
+        "is_demo": bool(example["is_demo"]),
+        "expected_annotators": int(example["expected_annotators"]),
+        "distinct_completed_annotators": len(completed),
+        "draft_count": draft_count,
+        "total_versions": len(history),
+        "guideline_ids": sorted(g for g in guideline_ids if g is not None),
+        "agreement_state": agreement_state,
+        "adjudicated": bool(adjudications),
+        "latest_adjudication": adjudications[0] if adjudications else None,
+        "completed_reviews": completed,
+    }
