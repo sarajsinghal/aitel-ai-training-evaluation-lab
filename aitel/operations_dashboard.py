@@ -20,8 +20,8 @@ def summary()->dict:
     active_flags=rows("SELECT status,COUNT(*) AS n FROM quality_flags WHERE status<>'resolved' GROUP BY status")
     return {
         "annotation_operations":{"total_examples":scalar("SELECT COUNT(*) n FROM quality_examples"),"real_examples":scalar("SELECT COUNT(*) n FROM quality_examples WHERE is_demo=0"),"synthetic_examples":scalar("SELECT COUNT(*) n FROM quality_examples WHERE is_demo=1"),
-            "completed_quality_annotations":scalar("SELECT COUNT(*) n FROM quality_annotations WHERE status='complete'"),"pending_legacy_tasks":scalar("SELECT COUNT(*) n FROM tasks WHERE status<>'Complete'"),
-            "corrected_annotation_versions":scalar("SELECT COUNT(*) n FROM quality_annotations WHERE correction_of IS NOT NULL"),"adjudications":scalar("SELECT COUNT(*) n FROM quality_adjudications"),
+            "completed_quality_annotations":scalar("SELECT COUNT(*) n FROM quality_annotations a JOIN quality_examples x ON x.id=a.example_id WHERE x.is_demo=0 AND a.source_origin='human' AND a.status='complete'"),"pending_legacy_tasks":scalar("SELECT COUNT(*) n FROM tasks WHERE status<>'Complete'"),
+            "corrected_annotation_versions":scalar("SELECT COUNT(*) n FROM quality_annotations a JOIN quality_examples x ON x.id=a.example_id WHERE x.is_demo=0 AND a.source_origin='human' AND a.status='complete' AND a.correction_of IS NOT NULL"),"adjudications":scalar("SELECT COUNT(*) n FROM quality_adjudications d JOIN quality_examples x ON x.id=d.example_id WHERE x.is_demo=0"),
             "flagged_examples":scalar("SELECT COUNT(DISTINCT source_record_id) n FROM quality_flags WHERE source_module='quality_example' AND status<>'resolved'"),
             "unresolved_disagreements":agreement["disagreement_count"]},
         "quality_control":{"active_flags":sum(x["n"] for x in active_flags),"by_status":{x["status"]:x["n"] for x in active_flags},"flag_trends_30d":trends,

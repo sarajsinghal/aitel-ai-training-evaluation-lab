@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from aitel import language_studio, quality_studio, rag_evaluation
+from aitel import language_studio, quality_studio, rag_evaluation, taxonomy
 from aitel.db import rows
 
 
@@ -17,12 +17,12 @@ def _grouped(sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
 
 
 def _reviewer_labels() -> int:
-    # Count recorded labels only; they are not authenticated accounts.
-    return _count("""SELECT COUNT(DISTINCT lower(trim(label))) n FROM (
+    # Count recorded normalized labels only; they are not authenticated accounts.
+    all_rows = rows("""SELECT label FROM (
         SELECT annotator AS label FROM tasks
-        UNION ALL SELECT annotator FROM quality_annotations
+        UNION ALL SELECT annotator FROM quality_annotations WHERE source_origin='human' AND status='complete'
         UNION ALL SELECT evaluator FROM evaluations
-        UNION ALL SELECT evaluator FROM language_reviews
+        UNION ALL SELECT evaluator FROM language_reviews WHERE source_origin='human' AND status='complete'
         UNION ALL SELECT reviewer FROM preferences
         UNION ALL SELECT adjudicator FROM quality_adjudications
         UNION ALL SELECT evaluator FROM support_evaluations
@@ -32,6 +32,7 @@ def _reviewer_labels() -> int:
         UNION ALL SELECT reviewer FROM video_review_records
         UNION ALL SELECT reviewer FROM rag_reviews
     ) WHERE trim(COALESCE(label,''))<>''""")
+    return len({taxonomy.normalize_identity(r["label"]) for r in all_rows if r.get("label") and str(r["label"]).strip()})
 
 
 def summary() -> dict[str, Any]:
@@ -40,7 +41,7 @@ def summary() -> dict[str, Any]:
         AND trim(COALESCE(label,''))<>''""")
     completed_quality = _count("""SELECT COUNT(*) n FROM quality_annotations a
         JOIN quality_examples x ON x.id=a.example_id
-        WHERE a.status='complete' AND x.is_demo=0""")
+        WHERE a.status='complete' AND a.source_origin='human' AND x.is_demo=0""")
     agreement = quality_studio.agreement_report()
     language = language_studio.summary()
     rag = rag_evaluation.summary()
@@ -59,26 +60,37 @@ def summary() -> dict[str, Any]:
         "quality_control_actions": _count("SELECT COUNT(*) n FROM quality_control_actions"),
     }
 
+    real_reviewer_rows = _grouped("""SELECT a.annotator
+        FROM quality_annotations a JOIN quality_examples x ON x.id=a.example_id
+        WHERE x.is_demo=0 AND a.status='complete' AND a.source_origin='human'""")
     real_annotation = {
         "examples": _count("SELECT COUNT(*) n FROM quality_examples WHERE is_demo=0"),
         "completed_reviews": completed_quality,
-        "reviewer_labels": _count("""SELECT COUNT(DISTINCT lower(trim(a.annotator))) n
-            FROM quality_annotations a JOIN quality_examples x ON x.id=a.example_id
-            WHERE x.is_demo=0 AND a.status='complete'"""),
+        "reviewer_labels": len({taxonomy.normalize_identity(r["annotator"]) for r in real_reviewer_rows}),
         "adjudications": _count("""SELECT COUNT(*) n FROM quality_adjudications d
             JOIN quality_examples x ON x.id=d.example_id WHERE x.is_demo=0"""),
         "agreement": agreement,
         "review_activity": _grouped("""SELECT 'Legacy task annotations' AS workflow,COUNT(*) AS records
             FROM tasks WHERE status='Complete' AND trim(COALESCE(label,''))<>'' UNION ALL
             SELECT 'Guideline-linked quality reviews',COUNT(*) FROM quality_annotations a
-            JOIN quality_examples x ON x.id=a.example_id WHERE x.is_demo=0 AND a.status='complete'"""),
+            JOIN quality_examples x ON x.id=a.example_id
+            WHERE x.is_demo=0 AND a.status='complete' AND a.source_origin='human'"""),
     }
 
     language_data = {
         **language,
-        "correction_count": _count("SELECT COUNT(*) n FROM language_reviews WHERE trim(corrected_text)<>''"),
-        "hinglish_count": _count("""SELECT COUNT(*) n FROM language_reviews
-            WHERE style IN ('Hinglish','Mixed-language') OR direction='Hindi-English mixed-language'"""),
+        "correction_count": _count("""SELECT COUNT(*) n FROM language_reviews l
+            LEFT JOIN annotation_datasets d ON d.id=l.dataset_id
+            LEFT JOIN quality_examples x ON x.id=l.example_id
+            WHERE l.status='complete' AND l.source_origin='human'
+              AND COALESCE(d.is_demo,0)=0 AND COALESCE(x.is_demo,0)=0
+              AND trim(l.corrected_text)<>''"""),
+        "hinglish_count": _count("""SELECT COUNT(*) n FROM language_reviews l
+            LEFT JOIN annotation_datasets d ON d.id=l.dataset_id
+            LEFT JOIN quality_examples x ON x.id=l.example_id
+            WHERE l.status='complete' AND l.source_origin='human'
+              AND COALESCE(d.is_demo,0)=0 AND COALESCE(x.is_demo,0)=0
+              AND (l.style IN ('Hinglish','Mixed-language') OR l.direction='Hindi-English mixed-language')"""),
     }
 
     qc_status = _grouped("""SELECT status,COUNT(*) AS records FROM quality_flags
@@ -134,10 +146,15 @@ def summary() -> dict[str, Any]:
         UNION ALL SELECT date(created_at),'Automated evaluations',COUNT(*)
             FROM automated_evaluations WHERE date(created_at)>=date('now','-90 day') GROUP BY date(created_at)
         UNION ALL SELECT date(a.created_at),'Real annotations',COUNT(*) FROM quality_annotations a
-            JOIN quality_examples x ON x.id=a.example_id WHERE x.is_demo=0 AND a.status='complete'
+            JOIN quality_examples x ON x.id=a.example_id
+            WHERE x.is_demo=0 AND a.status='complete' AND a.source_origin='human'
             AND date(a.created_at)>=date('now','-90 day') GROUP BY date(a.created_at)
-        UNION ALL SELECT date(created_at),'Language reviews',COUNT(*) FROM language_reviews
-            WHERE date(created_at)>=date('now','-90 day') GROUP BY date(created_at)
+        UNION ALL SELECT date(l.created_at),'Language reviews',COUNT(*) FROM language_reviews l
+            LEFT JOIN annotation_datasets d ON d.id=l.dataset_id
+            LEFT JOIN quality_examples x ON x.id=l.example_id
+            WHERE l.status='complete' AND l.source_origin='human'
+              AND COALESCE(d.is_demo,0)=0 AND COALESCE(x.is_demo,0)=0
+              AND date(l.created_at)>=date('now','-90 day') GROUP BY date(l.created_at)
         UNION ALL SELECT date(created_at),'Benchmark runs',COUNT(*) FROM benchmark_runs
             WHERE date(created_at)>=date('now','-90 day') GROUP BY date(created_at)
     ) GROUP BY day,module ORDER BY day""")

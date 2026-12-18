@@ -40,6 +40,9 @@ dashboard_ui.inject_shell_chrome()
 if "actor_label" not in st.session_state:
     st.session_state["actor_label"] = "demo-annotator"
 
+with aitel_db.connection() as _conn:
+    _schema_ver = int(_conn.execute("PRAGMA user_version").fetchone()[0])
+
 with st.sidebar:
     st.divider()
     actor = st.text_input(
@@ -47,15 +50,12 @@ with st.sidebar:
         key="actor_label",
         help="Attribution label stored with reviews and actions; not an authenticated account.",
     )
-    st.caption(f"v{aitel.__version__} · `{aitel_db.DB_PATH.name}` · SQLite v6")
+    st.caption(f"v{aitel.__version__} · `{aitel_db.DB_PATH.name}` · SQLite v{_schema_ver}")
 
 active_section, active_title = page_section_lookup.get(
     getattr(pg, "url_path", "") or getattr(pg, "title", ""),
     ("Overview", getattr(pg, "title", "Overview")),
 )
-
-with aitel_db.connection() as _conn:
-    _schema_ver = int(_conn.execute("PRAGMA user_version").fetchone()[0])
 
 dashboard_ui.render_top_bar(
     active_section,

@@ -16,9 +16,9 @@ class Phase3Tests(unittest.TestCase):
         row=db.rows("SELECT prompt,label FROM tasks WHERE id=?",(task,))[0]
         self.assertEqual(row,{"prompt":"legacy sample","label":"billing"})
         with db.connection() as c:
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0],6)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0],11)
             tables={x[0] for x in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            self.assertTrue({"quality_examples","annotation_guidelines","quality_annotations","quality_adjudications","language_reviews","support_evaluations"}.issubset(tables))
+            self.assertTrue({"quality_examples","annotation_guidelines","annotation_datasets","annotation_qa_reviews","annotation_review_assignments","ai_assistant_suggestions","dataset_imports","dataset_qa_findings","quality_annotations","quality_adjudications","language_reviews","support_evaluations"}.issubset(tables))
             self.assertEqual(c.execute("PRAGMA foreign_key_check").fetchall(),[])
             self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0],"ok")
 

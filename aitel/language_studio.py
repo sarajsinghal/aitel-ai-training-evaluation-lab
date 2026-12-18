@@ -6,6 +6,7 @@ import io
 import json
 from typing import Any
 
+from aitel import taxonomy
 from aitel.csv_safety import safe_csv_row
 from aitel.db import audit_in, connection, rows
 from aitel.training_ops import complete_assignment_in
@@ -155,7 +156,7 @@ def _clean_metadata(metadata: dict[str, Any] | None) -> dict[str, Any]:
             explanation = str(entry.get("explanation") or "").strip()[:4000]
             err_cat = str(entry.get("error_category") or "").strip()
             comment = str(entry.get("comment") or "").strip()[:4000]
-            if err_cat and err_cat not in ISSUES and err_cat != "None":
+            if err_cat and err_cat not in ISSUES and not taxonomy.is_supported_error_category(err_cat) and err_cat != "None":
                 raise ValueError(f"Unsupported error category '{err_cat}' on {ALL_LABELS.get(dim, dim)}.")
             if explanation or (err_cat and err_cat != "None") or comment:
                 dd[dim] = {
@@ -194,6 +195,14 @@ def save(
     evaluator: str,
     *,
     metadata: dict[str, Any] | None = None,
+    dataset_id: int | None = None,
+    example_id: int | None = None,
+    guideline_id: int | None = None,
+    status: str = "complete",
+    correction_of: int | None = None,
+    correction_reason: str = "",
+    review_role: str = "primary_annotator",
+    source_origin: str = "human",
 ) -> int:
     if direction not in DIRECTIONS or style not in STYLES:
         raise ValueError("Choose a supported language direction and style.")
@@ -204,7 +213,9 @@ def save(
         isinstance(x, bool) or not isinstance(x, int) or not 1 <= x <= 5 for x in scores.values()
     ):
         raise ValueError("Choose a 1–5 rating for all ten language criteria.")
-    if not isinstance(issues, list) or any(x not in ISSUES for x in issues):
+    if not isinstance(issues, list) or any(
+        not isinstance(x, str) or not (x in ISSUES or taxonomy.is_supported_error_category(x)) for x in issues
+    ):
         raise ValueError("Choose supported issue categories.")
     if (
         not isinstance(evidence, dict)
@@ -214,6 +225,15 @@ def save(
         or not evaluator.strip()
     ):
         raise ValueError("Add evaluation evidence, rationale, and evaluator.")
+    if status not in {"draft", "complete"}:
+        raise ValueError("Choose draft or complete status.")
+    if review_role not in {"primary_annotator", "independent_reviewer"}:
+        raise ValueError("Review role must be primary_annotator or independent_reviewer.")
+    if source_origin not in {"human", "ai_suggestion"}:
+        raise ValueError("Source origin must be human or ai_suggestion.")
+    evaluator_norm = " ".join(evaluator.strip().split())
+    if len(evaluator_norm) > 120:
+        raise ValueError("Evaluator label must be at most 120 characters.")
 
     cleaned_meta = _clean_metadata(metadata)
     has_evidence = any(isinstance(v, str) and v.strip() for v in evidence.values())
@@ -236,8 +256,50 @@ def save(
         correction_value = corr.get("preferred_translation") or corr.get("corrected_transcript") or ""
 
     with connection() as c:
+        if dataset_id is not None and not c.execute("SELECT 1 FROM annotation_datasets WHERE id=?", (dataset_id,)).fetchone():
+            raise ValueError("Annotation dataset was not found.")
+        ex_row = None
+        if example_id is not None:
+            ex_row = c.execute("SELECT id, task_type, dataset_id FROM quality_examples WHERE id=?", (example_id,)).fetchone()
+            if not ex_row:
+                raise ValueError("Linked quality example was not found.")
+            if dataset_id is None and ex_row["dataset_id"] is not None:
+                dataset_id = int(ex_row["dataset_id"])
+        if guideline_id is not None:
+            g_row = c.execute("SELECT id, task_type FROM annotation_guidelines WHERE id=?", (guideline_id,)).fetchone()
+            if not g_row:
+                raise ValueError("Linked annotation guideline was not found.")
+            if ex_row is not None and g_row["task_type"] != ex_row["task_type"]:
+                raise ValueError("Guideline version does not match the linked example type.")
+        version = 1
+        qa_status = "pending_review"
+        if correction_of is not None:
+            prior = c.execute(
+                "SELECT id, evaluator, version, qa_status, dataset_id, example_id, guideline_id FROM language_reviews WHERE id=?",
+                (correction_of,),
+            ).fetchone()
+            if not prior:
+                raise ValueError("Prior language review for correction was not found.")
+            if taxonomy.normalize_identity(prior["evaluator"]) != taxonomy.normalize_identity(evaluator_norm):
+                raise ValueError("Correction must be submitted by the same evaluator.")
+            version = int(prior["version"]) + 1
+            if prior["qa_status"] in {"rejected", "correction_required"} and status == "complete":
+                qa_status = "resubmitted"
+            if dataset_id is None and prior["dataset_id"] is not None:
+                dataset_id = int(prior["dataset_id"])
+            if example_id is None and prior["example_id"] is not None:
+                example_id = int(prior["example_id"])
+            if guideline_id is None and prior["guideline_id"] is not None:
+                guideline_id = int(prior["guideline_id"])
+
+        review_workflow_status = "Resubmitted" if qa_status == "resubmitted" else "Pending"
         cur = c.execute(
-            "INSERT INTO language_reviews(direction,style,source_text,candidate_text,corrected_text,scores_json,issue_categories_json,evidence_json,rationale,evaluator) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            """INSERT INTO language_reviews(
+                direction,style,source_text,candidate_text,corrected_text,scores_json,
+                issue_categories_json,evidence_json,rationale,evaluator,
+                dataset_id,example_id,guideline_id,version,correction_of,status,qa_status,
+                review_workflow_status,review_role,source_origin,correction_reason
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 direction,
                 style,
@@ -248,30 +310,63 @@ def save(
                 json.dumps(issues, ensure_ascii=False),
                 json.dumps(stored_evidence, ensure_ascii=False),
                 rationale.strip(),
-                evaluator.strip(),
+                evaluator_norm,
+                dataset_id,
+                example_id,
+                guideline_id,
+                version,
+                correction_of,
+                status,
+                qa_status,
+                review_workflow_status,
+                review_role,
+                source_origin,
+                correction_reason.strip(),
             ),
         )
         rid = int(cur.lastrowid)
         audit_in(
             c,
-            evaluator.strip(),
-            "created",
+            evaluator_norm,
+            "created" if correction_of is None else "corrected",
             "language_review",
             rid,
-            {"direction": direction, "style": style, "issue_count": len(issues), "severity": cleaned_meta.get("severity")},
+            {
+                "direction": direction,
+                "style": style,
+                "issue_count": len(issues),
+                "severity": cleaned_meta.get("severity"),
+                "dataset_id": dataset_id,
+                "example_id": example_id,
+                "guideline_id": guideline_id,
+                "version": version,
+                "correction_of": correction_of,
+                "status": status,
+                "qa_status": qa_status,
+            },
         )
-        complete_assignment_in(c, evaluator.strip(), "language_review", rid)
+        if status == "complete":
+            complete_assignment_in(c, evaluator_norm, "language_review", rid)
     return rid
 
 
 def history() -> list[dict[str, Any]]:
-    data = rows("SELECT * FROM language_reviews ORDER BY id DESC")
+    data = rows(
+        """SELECT l.*, d.name AS dataset_name, COALESCE(d.is_demo, ex.is_demo, 0) AS is_demo,
+                  g.name AS guideline_name, g.version AS guideline_version
+           FROM language_reviews l
+           LEFT JOIN annotation_datasets d ON d.id = l.dataset_id
+           LEFT JOIN quality_examples ex ON ex.id = l.example_id
+           LEFT JOIN annotation_guidelines g ON g.id = l.guideline_id
+           ORDER BY l.id DESC"""
+    )
     for x in data:
         scores = json.loads(x.pop("scores_json"))
         raw_evidence = json.loads(x.pop("evidence_json"))
         meta = raw_evidence.pop(_META_KEY, {}) if isinstance(raw_evidence, dict) else {}
         x["scores"] = scores
         x["issue_categories"] = json.loads(x.pop("issue_categories_json"))
+        x["canonical_issue_categories"] = taxonomy.normalize_error_categories(x["issue_categories"]) if x["issue_categories"] else []
         x["evidence"] = raw_evidence
         # Preserve exact arithmetic mean across the 10 scored core dimensions (no arbitrary weights).
         x["overall_score"] = round(sum(scores.values()) / len(scores), 2) if scores else None
@@ -284,6 +379,7 @@ def history() -> list[dict[str, Any]]:
             "Minor" if x["issue_categories"] else "None (style difference only)"
         )
         x["quality_controls"] = meta.get("quality_controls", [])
+        x["is_demo"] = bool(x.get("is_demo"))
     return data
 
 
@@ -294,6 +390,7 @@ def summary() -> dict[str, Any]:
         vals = [x["extra_scores"][k] for x in data if k in x.get("extra_scores", {})]
         extra_means[k] = sum(vals) / len(vals) if vals else None
     overall_vals = [x["overall_score"] for x in data if x.get("overall_score") is not None]
+    canonical_counts = {code: sum(code in x.get("canonical_issue_categories", []) for x in data) for code in taxonomy.CANONICAL_ERROR_CODES}
     return {
         "review_count": len(data),
         "overall_mean": round(sum(overall_vals) / len(overall_vals), 2) if overall_vals else None,
@@ -302,6 +399,7 @@ def summary() -> dict[str, Any]:
         },
         "extra_mean_scores": extra_means,
         "issue_counts": {issue: sum(issue in x["issue_categories"] for x in data) for issue in ISSUES},
+        "canonical_issue_counts": canonical_counts,
         "by_direction": {d: sum(x["direction"] == d for x in data) for d in DIRECTIONS},
         "by_severity": {s: sum(x.get("severity") == s for x in data) for s in SEVERITIES},
     }
@@ -326,9 +424,24 @@ def export_csv() -> str:
             "corrected_text",
             "scores",
             "issue_categories",
+            "canonical_issue_categories",
             "evidence",
             "rationale",
             "evaluator",
+            "dataset_id",
+            "dataset_name",
+            "example_id",
+            "guideline_id",
+            "guideline_name",
+            "guideline_version",
+            "version",
+            "correction_of",
+            "status",
+            "qa_status",
+            "qa_reviewed_by",
+            "qa_reviewed_at",
+            "qa_comment",
+            "is_demo",
             "created_at",
             "overall_score",
             "metadata",

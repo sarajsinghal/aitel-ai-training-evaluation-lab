@@ -26,9 +26,14 @@ def _key_from_sources(secrets: Any = None, environ: Any = None) -> str | None:
     value = env.get("PARALLEL_API_KEY")
     if value:
         return str(value).strip() or None
-    if secrets is not None:
+    sec = secrets
+    if sec is None and environ is None:
+        from aitel.providers.base import active_streamlit_secrets
+
+        sec = active_streamlit_secrets()
+    if sec is not None:
         try:
-            value = secrets.get("PARALLEL_API_KEY")
+            value = sec.get("PARALLEL_API_KEY")
         except Exception:
             value = None
         if value:

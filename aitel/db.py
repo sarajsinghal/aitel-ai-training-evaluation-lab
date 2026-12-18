@@ -27,6 +27,10 @@ def connection() -> Iterator[sqlite3.Connection]:
 
 def init_db() -> None:
     with connection() as c:
+        if str(DB_PATH) != ":memory:":
+            # Enable WAL mode for concurrent Streamlit reads/writes without altering table schemas.
+            c.execute("PRAGMA journal_mode=WAL")
+            c.execute("PRAGMA synchronous=NORMAL")
         c.executescript("""
         CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY,prompt TEXT NOT NULL,task_type TEXT NOT NULL,language TEXT NOT NULL DEFAULT 'English',status TEXT NOT NULL DEFAULT 'Open',annotator TEXT NOT NULL DEFAULT 'demo',label TEXT,notes TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS evaluations(id INTEGER PRIMARY KEY,prompt TEXT NOT NULL,response TEXT NOT NULL,accuracy INTEGER NOT NULL,relevance INTEGER NOT NULL,completeness INTEGER NOT NULL,instruction_following INTEGER NOT NULL,reasoning_quality INTEGER NOT NULL DEFAULT 3 CHECK(reasoning_quality BETWEEN 1 AND 5),language_quality INTEGER NOT NULL DEFAULT 3 CHECK(language_quality BETWEEN 1 AND 5),safety INTEGER NOT NULL,justification TEXT NOT NULL,evaluator TEXT NOT NULL DEFAULT 'demo',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -77,7 +81,60 @@ def init_db() -> None:
             id INTEGER PRIMARY KEY, name TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
             task_type TEXT NOT NULL, language TEXT NOT NULL, instructions TEXT NOT NULL,
             label_definitions_json TEXT NOT NULL DEFAULT '{}', examples_json TEXT NOT NULL DEFAULT '[]',
+            label_schema_json TEXT NOT NULL DEFAULT '{}',
+            validation_mode TEXT NOT NULL DEFAULT 'advisory' CHECK(validation_mode IN ('advisory','strict')),
             created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(name,version)
+        );
+        CREATE TABLE IF NOT EXISTS annotation_datasets(
+            id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, task_type TEXT NOT NULL,
+            language_scope TEXT NOT NULL DEFAULT 'Hindi-English', description TEXT NOT NULL DEFAULT '',
+            provenance_type TEXT NOT NULL DEFAULT 'human_curated' CHECK(provenance_type IN ('human_curated','imported_external','synthetic_demo','adjudicated_reference')),
+            is_demo INTEGER NOT NULL DEFAULT 0 CHECK(is_demo IN (0,1)),
+            guideline_id INTEGER REFERENCES annotation_guidelines(id),
+            source_name TEXT NOT NULL DEFAULT '',
+            import_status TEXT NOT NULL DEFAULT 'manual' CHECK(import_status IN ('manual','imported','partial','failed')),
+            validation_status TEXT NOT NULL DEFAULT 'not_run' CHECK(validation_status IN ('not_run','valid','warnings','failed')),
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS dataset_imports(
+            id INTEGER PRIMARY KEY,
+            dataset_id INTEGER NOT NULL REFERENCES annotation_datasets(id) ON DELETE CASCADE,
+            source_filename TEXT NOT NULL,
+            file_format TEXT NOT NULL CHECK(file_format IN ('csv','jsonl')),
+            file_sha256 TEXT NOT NULL,
+            encoding_detected TEXT NOT NULL DEFAULT 'utf-8',
+            total_rows INTEGER NOT NULL DEFAULT 0 CHECK(total_rows>=0),
+            valid_rows INTEGER NOT NULL DEFAULT 0 CHECK(valid_rows>=0),
+            invalid_rows INTEGER NOT NULL DEFAULT 0 CHECK(invalid_rows>=0),
+            duplicate_rows INTEGER NOT NULL DEFAULT 0 CHECK(duplicate_rows>=0),
+            imported_rows INTEGER NOT NULL DEFAULT 0 CHECK(imported_rows>=0),
+            import_status TEXT NOT NULL CHECK(import_status IN ('imported','partial','failed')),
+            validation_status TEXT NOT NULL CHECK(validation_status IN ('valid','warnings','failed')),
+            column_mapping_json TEXT NOT NULL DEFAULT '{}',
+            validation_summary_json TEXT NOT NULL DEFAULT '{}',
+            imported_by TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS dataset_qa_findings(
+            id INTEGER PRIMARY KEY,
+            dataset_id INTEGER REFERENCES annotation_datasets(id) ON DELETE CASCADE,
+            target_type TEXT NOT NULL CHECK(target_type IN ('quality_example','quality_annotation','language_review')),
+            target_id INTEGER NOT NULL,
+            example_id INTEGER REFERENCES quality_examples(id) ON DELETE CASCADE,
+            rule_code TEXT NOT NULL,
+            error_category TEXT NOT NULL,
+            severity TEXT NOT NULL CHECK(severity IN ('minor','major','critical')),
+            description TEXT NOT NULL,
+            suggested_correction TEXT NOT NULL DEFAULT '',
+            review_status TEXT NOT NULL DEFAULT 'open' CHECK(review_status IN ('open','acknowledged','resolved','dismissed')),
+            is_demo INTEGER NOT NULL DEFAULT 0 CHECK(is_demo IN (0,1)),
+            reviewed_by TEXT,
+            reviewed_at TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(target_type,target_id,rule_code)
         );
         CREATE TABLE IF NOT EXISTS quality_examples(
             id INTEGER PRIMARY KEY, example_key TEXT NOT NULL UNIQUE, input_text TEXT NOT NULL,
@@ -85,6 +142,8 @@ def init_db() -> None:
             expected_annotators INTEGER NOT NULL DEFAULT 2 CHECK(expected_annotators BETWEEN 1 AND 10),
             reference_labels_json TEXT NOT NULL DEFAULT '{}', demo_decisions_json TEXT NOT NULL DEFAULT '[]',
             adjudicated_label TEXT, disagreement_example INTEGER NOT NULL DEFAULT 0 CHECK(disagreement_example IN (0,1)),
+            dataset_id INTEGER REFERENCES annotation_datasets(id),
+            item_metadata_json TEXT NOT NULL DEFAULT '{}',
             created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS quality_annotations(
@@ -94,19 +153,96 @@ def init_db() -> None:
             is_ambiguous INTEGER NOT NULL DEFAULT 0 CHECK(is_ambiguous IN (0,1)),
             error_categories_json TEXT NOT NULL DEFAULT '[]', guideline_id INTEGER REFERENCES annotation_guidelines(id),
             status TEXT NOT NULL CHECK(status IN ('draft','complete')), correction_of INTEGER REFERENCES quality_annotations(id),
+            qa_status TEXT NOT NULL DEFAULT 'pending_review' CHECK(qa_status IN ('pending_review','approved','rejected','correction_required','resubmitted')),
+            qa_reviewed_by TEXT, qa_reviewed_at TEXT, qa_comment TEXT NOT NULL DEFAULT '',
+            review_workflow_status TEXT NOT NULL DEFAULT 'Pending' CHECK(review_workflow_status IN ('Pending','In Progress','Approved','Rejected','Correction Requested','Resubmitted','Adjudication Required')),
+            review_role TEXT NOT NULL DEFAULT 'primary_annotator' CHECK(review_role IN ('primary_annotator','independent_reviewer')),
+            source_origin TEXT NOT NULL DEFAULT 'human' CHECK(source_origin IN ('human','ai_suggestion')),
+            correction_reason TEXT NOT NULL DEFAULT '',
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(example_id,annotator,version)
         );
         CREATE TABLE IF NOT EXISTS quality_adjudications(
             id INTEGER PRIMARY KEY, example_id INTEGER NOT NULL REFERENCES quality_examples(id) ON DELETE CASCADE,
             annotation_a_id INTEGER NOT NULL REFERENCES quality_annotations(id), annotation_b_id INTEGER NOT NULL REFERENCES quality_annotations(id),
             adjudicator TEXT NOT NULL, final_label TEXT NOT NULL, final_labels_json TEXT NOT NULL DEFAULT '{}',
-            rationale TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            rationale TEXT NOT NULL,
+            error_attribution_json TEXT NOT NULL DEFAULT '{}',
+            adjudication_status TEXT NOT NULL DEFAULT 'final' CHECK(adjudication_status IN ('final','escalated')),
+            outcome TEXT NOT NULL DEFAULT 'new_adjudicated_annotation' CHECK(outcome IN ('accepted_a','accepted_b','both_rejected','new_adjudicated_annotation','escalated')),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS language_reviews(
             id INTEGER PRIMARY KEY, direction TEXT NOT NULL, style TEXT NOT NULL, source_text TEXT NOT NULL,
             candidate_text TEXT NOT NULL, corrected_text TEXT NOT NULL DEFAULT '', scores_json TEXT NOT NULL,
             issue_categories_json TEXT NOT NULL DEFAULT '[]', evidence_json TEXT NOT NULL DEFAULT '{}',
-            rationale TEXT NOT NULL, evaluator TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            rationale TEXT NOT NULL, evaluator TEXT NOT NULL,
+            dataset_id INTEGER REFERENCES annotation_datasets(id),
+            example_id INTEGER REFERENCES quality_examples(id),
+            guideline_id INTEGER REFERENCES annotation_guidelines(id),
+            version INTEGER NOT NULL DEFAULT 1 CHECK(version>0),
+            correction_of INTEGER REFERENCES language_reviews(id),
+            status TEXT NOT NULL DEFAULT 'complete' CHECK(status IN ('draft','complete')),
+            qa_status TEXT NOT NULL DEFAULT 'pending_review' CHECK(qa_status IN ('pending_review','approved','rejected','correction_required','resubmitted')),
+            qa_reviewed_by TEXT, qa_reviewed_at TEXT, qa_comment TEXT NOT NULL DEFAULT '',
+            review_workflow_status TEXT NOT NULL DEFAULT 'Pending' CHECK(review_workflow_status IN ('Pending','In Progress','Approved','Rejected','Correction Requested','Resubmitted','Adjudication Required')),
+            review_role TEXT NOT NULL DEFAULT 'primary_annotator' CHECK(review_role IN ('primary_annotator','independent_reviewer')),
+            source_origin TEXT NOT NULL DEFAULT 'human' CHECK(source_origin IN ('human','ai_suggestion')),
+            correction_reason TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS annotation_review_assignments(
+            id INTEGER PRIMARY KEY,
+            target_type TEXT NOT NULL CHECK(target_type IN ('quality_example','quality_annotation','language_review')),
+            target_id INTEGER NOT NULL,
+            assignment_role TEXT NOT NULL CHECK(assignment_role IN ('independent_annotation','qa_review','adjudication')),
+            original_annotator TEXT NOT NULL DEFAULT '',
+            assigned_reviewer TEXT NOT NULL,
+            review_status TEXT NOT NULL DEFAULT 'Pending' CHECK(review_status IN ('Pending','In Progress','Approved','Rejected','Correction Requested','Resubmitted','Adjudication Required')),
+            reviewer_comments TEXT NOT NULL DEFAULT '',
+            decision_reason TEXT NOT NULL DEFAULT '',
+            assigned_by TEXT NOT NULL,
+            assigned_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            submitted_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS annotation_qa_reviews(
+            id INTEGER PRIMARY KEY,
+            target_type TEXT NOT NULL CHECK(target_type IN ('quality_annotation','language_review')),
+            target_id INTEGER NOT NULL,
+            qa_reviewer TEXT NOT NULL,
+            decision TEXT NOT NULL CHECK(decision IN ('approved','rejected','correction_required')),
+            error_categories_json TEXT NOT NULL DEFAULT '[]',
+            severity TEXT CHECK(severity IS NULL OR severity IN ('minor','major','critical')),
+            reviewer_comments TEXT NOT NULL DEFAULT '',
+            proposed_correction_json TEXT NOT NULL DEFAULT '{}',
+            assignment_id INTEGER REFERENCES annotation_review_assignments(id),
+            workflow_decision TEXT NOT NULL DEFAULT '' CHECK(workflow_decision IN ('','Pending','In Progress','Approved','Rejected','Correction Requested','Resubmitted','Adjudication Required')),
+            decision_reason TEXT NOT NULL DEFAULT '',
+            escalate_adjudication INTEGER NOT NULL DEFAULT 0 CHECK(escalate_adjudication IN (0,1)),
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS ai_assistant_suggestions(
+            id INTEGER PRIMARY KEY,
+            target_type TEXT NOT NULL CHECK(target_type IN ('quality_example','language_review_draft','dataset_qa_finding','calibration_attempt','iaa_report','training_operations','evaluation_report')),
+            target_id INTEGER,
+            task_type TEXT NOT NULL,
+            provider_id TEXT NOT NULL CHECK(provider_id IN ('ollama','parallel','openai')),
+            deployment_scope TEXT NOT NULL CHECK(deployment_scope IN ('local','cloud')),
+            model_name TEXT NOT NULL,
+            prompt_version TEXT NOT NULL,
+            prompt_hash TEXT NOT NULL,
+            model_params_json TEXT NOT NULL DEFAULT '{}',
+            suggestion_json TEXT NOT NULL DEFAULT '{}',
+            rationale_text TEXT NOT NULL DEFAULT '',
+            usage_json TEXT NOT NULL DEFAULT '{}',
+            latency_ms INTEGER CHECK(latency_ms IS NULL OR latency_ms>=0),
+            status TEXT NOT NULL DEFAULT 'generated' CHECK(status IN ('generated','accepted','used_as_draft','dismissed','failed')),
+            error_type TEXT,
+            error_message TEXT,
+            reviewed_by TEXT,
+            reviewed_at TEXT,
+            created_by TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
         CREATE TABLE IF NOT EXISTS support_evaluations(
             id INTEGER PRIMARY KEY, example_id INTEGER NOT NULL REFERENCES quality_examples(id) ON DELETE CASCADE,
@@ -277,6 +413,142 @@ def init_db() -> None:
         if "response_timestamp" not in response_columns:
             c.execute("ALTER TABLE benchmark_responses ADD COLUMN response_timestamp TEXT NOT NULL DEFAULT ''")
             c.execute("UPDATE benchmark_responses SET response_timestamp=created_at WHERE response_timestamp=''")
+        # Phase 1 additive v7 migrations for existing databases.
+        guideline_columns = {row["name"] for row in c.execute("PRAGMA table_info(annotation_guidelines)")}
+        if "label_schema_json" not in guideline_columns:
+            c.execute("ALTER TABLE annotation_guidelines ADD COLUMN label_schema_json TEXT NOT NULL DEFAULT '{}'")
+        if "validation_mode" not in guideline_columns:
+            c.execute("ALTER TABLE annotation_guidelines ADD COLUMN validation_mode TEXT NOT NULL DEFAULT 'advisory' CHECK(validation_mode IN ('advisory','strict'))")
+        qexample_columns = {row["name"] for row in c.execute("PRAGMA table_info(quality_examples)")}
+        if "dataset_id" not in qexample_columns:
+            c.execute("ALTER TABLE quality_examples ADD COLUMN dataset_id INTEGER REFERENCES annotation_datasets(id)")
+        if "item_metadata_json" not in qexample_columns:
+            c.execute("ALTER TABLE quality_examples ADD COLUMN item_metadata_json TEXT NOT NULL DEFAULT '{}'")
+        qann_columns = {row["name"] for row in c.execute("PRAGMA table_info(quality_annotations)")}
+        if "qa_status" not in qann_columns:
+            c.execute("ALTER TABLE quality_annotations ADD COLUMN qa_status TEXT NOT NULL DEFAULT 'pending_review' CHECK(qa_status IN ('pending_review','approved','rejected','correction_required','resubmitted'))")
+        if "qa_reviewed_by" not in qann_columns:
+            c.execute("ALTER TABLE quality_annotations ADD COLUMN qa_reviewed_by TEXT")
+        if "qa_reviewed_at" not in qann_columns:
+            c.execute("ALTER TABLE quality_annotations ADD COLUMN qa_reviewed_at TEXT")
+        if "qa_comment" not in qann_columns:
+            c.execute("ALTER TABLE quality_annotations ADD COLUMN qa_comment TEXT NOT NULL DEFAULT ''")
+        if "review_workflow_status" not in qann_columns:
+            c.execute("ALTER TABLE quality_annotations ADD COLUMN review_workflow_status TEXT NOT NULL DEFAULT 'Pending' CHECK(review_workflow_status IN ('Pending','In Progress','Approved','Rejected','Correction Requested','Resubmitted','Adjudication Required'))")
+            c.execute("UPDATE quality_annotations SET review_workflow_status=CASE qa_status WHEN 'approved' THEN 'Approved' WHEN 'rejected' THEN 'Rejected' WHEN 'correction_required' THEN 'Correction Requested' WHEN 'resubmitted' THEN 'Resubmitted' ELSE 'Pending' END")
+        if "review_role" not in qann_columns:
+            c.execute("ALTER TABLE quality_annotations ADD COLUMN review_role TEXT NOT NULL DEFAULT 'primary_annotator' CHECK(review_role IN ('primary_annotator','independent_reviewer'))")
+        if "source_origin" not in qann_columns:
+            c.execute("ALTER TABLE quality_annotations ADD COLUMN source_origin TEXT NOT NULL DEFAULT 'human' CHECK(source_origin IN ('human','ai_suggestion'))")
+        if "correction_reason" not in qann_columns:
+            c.execute("ALTER TABLE quality_annotations ADD COLUMN correction_reason TEXT NOT NULL DEFAULT ''")
+        lang_columns = {row["name"] for row in c.execute("PRAGMA table_info(language_reviews)")}
+        if "dataset_id" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN dataset_id INTEGER REFERENCES annotation_datasets(id)")
+        if "example_id" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN example_id INTEGER REFERENCES quality_examples(id)")
+        if "guideline_id" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN guideline_id INTEGER REFERENCES annotation_guidelines(id)")
+        if "version" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN version INTEGER NOT NULL DEFAULT 1 CHECK(version>0)")
+        if "correction_of" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN correction_of INTEGER REFERENCES language_reviews(id)")
+        if "status" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN status TEXT NOT NULL DEFAULT 'complete' CHECK(status IN ('draft','complete'))")
+        if "qa_status" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN qa_status TEXT NOT NULL DEFAULT 'pending_review' CHECK(qa_status IN ('pending_review','approved','rejected','correction_required','resubmitted'))")
+        if "qa_reviewed_by" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN qa_reviewed_by TEXT")
+        if "qa_reviewed_at" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN qa_reviewed_at TEXT")
+        if "qa_comment" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN qa_comment TEXT NOT NULL DEFAULT ''")
+        if "review_workflow_status" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN review_workflow_status TEXT NOT NULL DEFAULT 'Pending' CHECK(review_workflow_status IN ('Pending','In Progress','Approved','Rejected','Correction Requested','Resubmitted','Adjudication Required'))")
+            c.execute("UPDATE language_reviews SET review_workflow_status=CASE qa_status WHEN 'approved' THEN 'Approved' WHEN 'rejected' THEN 'Rejected' WHEN 'correction_required' THEN 'Correction Requested' WHEN 'resubmitted' THEN 'Resubmitted' ELSE 'Pending' END")
+        if "review_role" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN review_role TEXT NOT NULL DEFAULT 'primary_annotator' CHECK(review_role IN ('primary_annotator','independent_reviewer'))")
+        if "source_origin" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN source_origin TEXT NOT NULL DEFAULT 'human' CHECK(source_origin IN ('human','ai_suggestion'))")
+        if "correction_reason" not in lang_columns:
+            c.execute("ALTER TABLE language_reviews ADD COLUMN correction_reason TEXT NOT NULL DEFAULT ''")
+        adj_columns = {row["name"] for row in c.execute("PRAGMA table_info(quality_adjudications)")}
+        if "error_attribution_json" not in adj_columns:
+            c.execute("ALTER TABLE quality_adjudications ADD COLUMN error_attribution_json TEXT NOT NULL DEFAULT '{}'")
+        if "adjudication_status" not in adj_columns:
+            c.execute("ALTER TABLE quality_adjudications ADD COLUMN adjudication_status TEXT NOT NULL DEFAULT 'final' CHECK(adjudication_status IN ('final','escalated'))")
+        if "outcome" not in adj_columns:
+            c.execute("ALTER TABLE quality_adjudications ADD COLUMN outcome TEXT NOT NULL DEFAULT 'new_adjudicated_annotation' CHECK(outcome IN ('accepted_a','accepted_b','both_rejected','new_adjudicated_annotation','escalated'))")
+        qa_rev_columns = {row["name"] for row in c.execute("PRAGMA table_info(annotation_qa_reviews)")}
+        if "assignment_id" not in qa_rev_columns:
+            c.execute("ALTER TABLE annotation_qa_reviews ADD COLUMN assignment_id INTEGER REFERENCES annotation_review_assignments(id)")
+        if "workflow_decision" not in qa_rev_columns:
+            c.execute("ALTER TABLE annotation_qa_reviews ADD COLUMN workflow_decision TEXT NOT NULL DEFAULT '' CHECK(workflow_decision IN ('','Pending','In Progress','Approved','Rejected','Correction Requested','Resubmitted','Adjudication Required'))")
+        if "decision_reason" not in qa_rev_columns:
+            c.execute("ALTER TABLE annotation_qa_reviews ADD COLUMN decision_reason TEXT NOT NULL DEFAULT ''")
+        if "escalate_adjudication" not in qa_rev_columns:
+            c.execute("ALTER TABLE annotation_qa_reviews ADD COLUMN escalate_adjudication INTEGER NOT NULL DEFAULT 0 CHECK(escalate_adjudication IN (0,1))")
+        # Phase 2 additive v8 migrations for annotation_datasets metadata & import/QA tracking.
+        ads_columns = {row["name"] for row in c.execute("PRAGMA table_info(annotation_datasets)")}
+        if "source_name" not in ads_columns:
+            c.execute("ALTER TABLE annotation_datasets ADD COLUMN source_name TEXT NOT NULL DEFAULT ''")
+        if "import_status" not in ads_columns:
+            c.execute("ALTER TABLE annotation_datasets ADD COLUMN import_status TEXT NOT NULL DEFAULT 'manual' CHECK(import_status IN ('manual','imported','partial','failed'))")
+        if "validation_status" not in ads_columns:
+            c.execute("ALTER TABLE annotation_datasets ADD COLUMN validation_status TEXT NOT NULL DEFAULT 'not_run' CHECK(validation_status IN ('not_run','valid','warnings','failed'))")
+        if "metadata_json" not in ads_columns:
+            c.execute("ALTER TABLE annotation_datasets ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '{}'")
+        if "updated_at" not in ads_columns:
+            c.execute("ALTER TABLE annotation_datasets ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''")
+            c.execute("UPDATE annotation_datasets SET updated_at=created_at WHERE updated_at=''")
+        # Phase 4C additive v11 migrations: calibration thresholds + expanded AI suggestion target types.
+        gdv_columns = {row["name"] for row in c.execute("PRAGMA table_info(golden_dataset_versions)")}
+        if "calibration_pass_threshold" not in gdv_columns:
+            c.execute("ALTER TABLE golden_dataset_versions ADD COLUMN calibration_pass_threshold REAL CHECK(calibration_pass_threshold IS NULL OR (calibration_pass_threshold BETWEEN 0 AND 1))")
+        if "calibration_kappa_threshold" not in gdv_columns:
+            c.execute("ALTER TABLE golden_dataset_versions ADD COLUMN calibration_kappa_threshold REAL CHECK(calibration_kappa_threshold IS NULL OR (calibration_kappa_threshold BETWEEN 0 AND 1))")
+        ai_tbl_sql = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='ai_assistant_suggestions'").fetchone()
+        if ai_tbl_sql and "calibration_attempt" not in (ai_tbl_sql["sql"] or ""):
+            c.execute("""CREATE TABLE ai_assistant_suggestions_v11(
+                id INTEGER PRIMARY KEY,
+                target_type TEXT NOT NULL CHECK(target_type IN ('quality_example','language_review_draft','dataset_qa_finding','calibration_attempt','iaa_report','training_operations','evaluation_report')),
+                target_id INTEGER,
+                task_type TEXT NOT NULL,
+                provider_id TEXT NOT NULL CHECK(provider_id IN ('ollama','parallel','openai')),
+                deployment_scope TEXT NOT NULL CHECK(deployment_scope IN ('local','cloud')),
+                model_name TEXT NOT NULL,
+                prompt_version TEXT NOT NULL,
+                prompt_hash TEXT NOT NULL,
+                model_params_json TEXT NOT NULL DEFAULT '{}',
+                suggestion_json TEXT NOT NULL DEFAULT '{}',
+                rationale_text TEXT NOT NULL DEFAULT '',
+                usage_json TEXT NOT NULL DEFAULT '{}',
+                latency_ms INTEGER CHECK(latency_ms IS NULL OR latency_ms>=0),
+                status TEXT NOT NULL DEFAULT 'generated' CHECK(status IN ('generated','accepted','used_as_draft','dismissed','failed')),
+                error_type TEXT,
+                error_message TEXT,
+                reviewed_by TEXT,
+                reviewed_at TEXT,
+                created_by TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )""")
+            c.execute("INSERT INTO ai_assistant_suggestions_v11 SELECT * FROM ai_assistant_suggestions")
+            c.execute("DROP TABLE ai_assistant_suggestions")
+            c.execute("ALTER TABLE ai_assistant_suggestions_v11 RENAME TO ai_assistant_suggestions")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_annotation_datasets_demo ON annotation_datasets(is_demo,created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_dataset_imports_dataset ON dataset_imports(dataset_id,created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_dataset_imports_hash ON dataset_imports(dataset_id,file_sha256)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_dataset_qa_findings_dataset ON dataset_qa_findings(dataset_id,review_status,severity)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_dataset_qa_findings_target ON dataset_qa_findings(target_type,target_id)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_quality_examples_dataset ON quality_examples(dataset_id,is_demo)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_quality_annotations_qa ON quality_annotations(qa_status,created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_annotation_qa_reviews_target ON annotation_qa_reviews(target_type,target_id,created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ann_review_assign_reviewer ON annotation_review_assignments(lower(trim(assigned_reviewer)),review_status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ann_review_assign_target ON annotation_review_assignments(target_type,target_id,assignment_role)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ai_suggestions_target ON ai_assistant_suggestions(target_type,target_id,created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_ai_suggestions_provider ON ai_assistant_suggestions(provider_id,deployment_scope,created_at)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_language_reviews_dataset ON language_reviews(dataset_id,example_id,qa_status)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_language_reviews_correction ON language_reviews(correction_of)")
         c.execute("CREATE INDEX IF NOT EXISTS idx_evaluations_parallel_response ON evaluations(parallel_response_id)")
         c.execute("CREATE UNIQUE INDEX IF NOT EXISTS uq_evaluations_parallel_response ON evaluations(parallel_response_id) WHERE parallel_response_id IS NOT NULL")
         # Additive same-parent safeguards. These preserve existing rows and
@@ -345,10 +617,74 @@ def init_db() -> None:
             WHEN NEW.run_case_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM benchmark_run_cases c JOIN benchmark_runs r ON r.id=c.run_id
                 WHERE c.id=NEW.run_case_id AND (NEW.dataset_version_id IS NULL OR NEW.dataset_version_id=r.version_id))
             BEGIN SELECT RAISE(ABORT,'RAG review case and dataset version must match'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_quality_annotations_norm_identity_insert BEFORE INSERT ON quality_annotations
+            WHEN EXISTS(SELECT 1 FROM quality_annotations WHERE id<>COALESCE(NEW.id,-1) AND example_id=NEW.example_id
+                AND lower(trim(annotator))=lower(trim(NEW.annotator)) AND version=NEW.version)
+            BEGIN SELECT RAISE(ABORT,'normalized annotator version already exists for this example'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_quality_annotations_norm_identity_update BEFORE UPDATE OF example_id,annotator,version ON quality_annotations
+            WHEN EXISTS(SELECT 1 FROM quality_annotations WHERE id<>NEW.id AND example_id=NEW.example_id
+                AND lower(trim(annotator))=lower(trim(NEW.annotator)) AND version=NEW.version)
+            BEGIN SELECT RAISE(ABORT,'normalized annotator version already exists for this example'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_qa_review_target_exists_insert BEFORE INSERT ON annotation_qa_reviews
+            WHEN NOT ((NEW.target_type='quality_annotation' AND EXISTS(SELECT 1 FROM quality_annotations WHERE id=NEW.target_id))
+                OR (NEW.target_type='language_review' AND EXISTS(SELECT 1 FROM language_reviews WHERE id=NEW.target_id)))
+            BEGIN SELECT RAISE(ABORT,'QA review target record does not exist'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_qa_review_target_exists_update BEFORE UPDATE OF target_type,target_id ON annotation_qa_reviews
+            WHEN NOT ((NEW.target_type='quality_annotation' AND EXISTS(SELECT 1 FROM quality_annotations WHERE id=NEW.target_id))
+                OR (NEW.target_type='language_review' AND EXISTS(SELECT 1 FROM language_reviews WHERE id=NEW.target_id)))
+            BEGIN SELECT RAISE(ABORT,'QA review target record does not exist'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_qa_review_no_self_annotation_insert BEFORE INSERT ON annotation_qa_reviews
+            WHEN NEW.target_type='quality_annotation' AND EXISTS(SELECT 1 FROM quality_annotations a
+                WHERE a.id=NEW.target_id AND lower(trim(a.annotator))=lower(trim(NEW.qa_reviewer)))
+            BEGIN SELECT RAISE(ABORT,'annotator cannot QA-review their own annotation'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_qa_review_no_self_annotation_update BEFORE UPDATE OF target_type,target_id,qa_reviewer ON annotation_qa_reviews
+            WHEN NEW.target_type='quality_annotation' AND EXISTS(SELECT 1 FROM quality_annotations a
+                WHERE a.id=NEW.target_id AND lower(trim(a.annotator))=lower(trim(NEW.qa_reviewer)))
+            BEGIN SELECT RAISE(ABORT,'annotator cannot QA-review their own annotation'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_qa_review_no_self_language_insert BEFORE INSERT ON annotation_qa_reviews
+            WHEN NEW.target_type='language_review' AND EXISTS(SELECT 1 FROM language_reviews l
+                WHERE l.id=NEW.target_id AND lower(trim(l.evaluator))=lower(trim(NEW.qa_reviewer)))
+            BEGIN SELECT RAISE(ABORT,'evaluator cannot QA-review their own language review'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_qa_review_no_self_language_update BEFORE UPDATE OF target_type,target_id,qa_reviewer ON annotation_qa_reviews
+            WHEN NEW.target_type='language_review' AND EXISTS(SELECT 1 FROM language_reviews l
+                WHERE l.id=NEW.target_id AND lower(trim(l.evaluator))=lower(trim(NEW.qa_reviewer)))
+            BEGIN SELECT RAISE(ABORT,'evaluator cannot QA-review their own language review'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_adjudication_no_self_insert BEFORE INSERT ON quality_adjudications
+            WHEN EXISTS(SELECT 1 FROM quality_annotations a WHERE a.id IN (NEW.annotation_a_id,NEW.annotation_b_id)
+                AND lower(trim(a.annotator))=lower(trim(NEW.adjudicator)))
+            BEGIN SELECT RAISE(ABORT,'adjudicator cannot adjudicate their own annotation'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_adjudication_no_self_update BEFORE UPDATE OF annotation_a_id,annotation_b_id,adjudicator ON quality_adjudications
+            WHEN EXISTS(SELECT 1 FROM quality_annotations a WHERE a.id IN (NEW.annotation_a_id,NEW.annotation_b_id)
+                AND lower(trim(a.annotator))=lower(trim(NEW.adjudicator)))
+            BEGIN SELECT RAISE(ABORT,'adjudicator cannot adjudicate their own annotation'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_language_review_correction_insert BEFORE INSERT ON language_reviews
+            WHEN NEW.correction_of IS NOT NULL AND NOT EXISTS(SELECT 1 FROM language_reviews p
+                WHERE p.id=NEW.correction_of AND lower(trim(p.evaluator))=lower(trim(NEW.evaluator)))
+            BEGIN SELECT RAISE(ABORT,'language review correction must belong to the same evaluator'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_language_review_correction_update BEFORE UPDATE OF correction_of,evaluator ON language_reviews
+            WHEN NEW.correction_of IS NOT NULL AND NOT EXISTS(SELECT 1 FROM language_reviews p
+                WHERE p.id=NEW.correction_of AND lower(trim(p.evaluator))=lower(trim(NEW.evaluator)))
+            BEGIN SELECT RAISE(ABORT,'language review correction must belong to the same evaluator'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_ann_review_assign_target_exists_insert BEFORE INSERT ON annotation_review_assignments
+            WHEN NOT ((NEW.target_type='quality_example' AND EXISTS(SELECT 1 FROM quality_examples WHERE id=NEW.target_id))
+                OR (NEW.target_type='quality_annotation' AND EXISTS(SELECT 1 FROM quality_annotations WHERE id=NEW.target_id))
+                OR (NEW.target_type='language_review' AND EXISTS(SELECT 1 FROM language_reviews WHERE id=NEW.target_id)))
+            BEGIN SELECT RAISE(ABORT,'review assignment target record does not exist'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_ann_review_assign_target_exists_update BEFORE UPDATE OF target_type,target_id ON annotation_review_assignments
+            WHEN NOT ((NEW.target_type='quality_example' AND EXISTS(SELECT 1 FROM quality_examples WHERE id=NEW.target_id))
+                OR (NEW.target_type='quality_annotation' AND EXISTS(SELECT 1 FROM quality_annotations WHERE id=NEW.target_id))
+                OR (NEW.target_type='language_review' AND EXISTS(SELECT 1 FROM language_reviews WHERE id=NEW.target_id)))
+            BEGIN SELECT RAISE(ABORT,'review assignment target record does not exist'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_ann_review_assign_no_self_insert BEFORE INSERT ON annotation_review_assignments
+            WHEN trim(COALESCE(NEW.original_annotator,''))<>'' AND lower(trim(NEW.assigned_reviewer))=lower(trim(NEW.original_annotator))
+            BEGIN SELECT RAISE(ABORT,'assigned reviewer cannot be the same as original annotator'); END""",
+            """CREATE TRIGGER IF NOT EXISTS trg_ann_review_assign_no_self_update BEFORE UPDATE OF assigned_reviewer,original_annotator ON annotation_review_assignments
+            WHEN trim(COALESCE(NEW.original_annotator,''))<>'' AND lower(trim(NEW.assigned_reviewer))=lower(trim(NEW.original_annotator))
+            BEGIN SELECT RAISE(ABORT,'assigned reviewer cannot be the same as original annotator'); END""",
         )
         for trigger in triggers:c.execute(trigger)
-        if c.execute("PRAGMA user_version").fetchone()[0] < 6:
-            c.execute("PRAGMA user_version=6")
+        if c.execute("PRAGMA user_version").fetchone()[0] < 11:
+            c.execute("PRAGMA user_version=11")
 
 def safe_select(sql: str, args: tuple[Any, ...] = (), limit: int = 1000) -> list[dict[str, Any]]:
     """Run a bounded, read-only SELECT against application tables only."""
@@ -365,6 +701,7 @@ def safe_select(sql: str, args: tuple[Any, ...] = (), limit: int = 1000) -> list
                       "video_preference_pairs", "video_review_records", "video_no_error_records",
                       "prompt_versions", "automated_evaluations", "automated_claims",
                       "automated_citation_assessments", "automated_verification_cache", "annotation_guidelines",
+                      "annotation_datasets", "annotation_qa_reviews", "annotation_review_assignments", "ai_assistant_suggestions", "dataset_imports", "dataset_qa_findings",
                       "quality_examples", "quality_annotations", "quality_adjudications", "language_reviews",
                       "support_evaluations", "evaluator_profiles", "evaluator_assignments", "evaluator_feedback",
                       "quality_flags", "quality_control_actions"}

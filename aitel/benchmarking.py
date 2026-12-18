@@ -9,8 +9,11 @@ from typing import Any
 from aitel import evaluation, golden_datasets
 from aitel.db import audit_in, connection, rows
 from aitel.csv_safety import safe_csv_row
-from aitel.providers.benchmark_adapters import ManualImportAdapter, OpenAIBenchmarkProvider, ParallelBenchmarkProvider
+from aitel.providers.benchmark_adapters import ManualImportAdapter, OllamaBenchmarkProvider, OpenAIBenchmarkProvider, ParallelBenchmarkProvider
 from aitel.providers.base import ProviderFailure
+
+# Hardware guardrail for 8 GB RAM host when running sequential local Ollama benchmark suites.
+MAX_OLLAMA_BENCHMARK_CASES = 25
 
 CATEGORIES=("General LLM Evaluation","Factual Accuracy","Logical Reasoning","Instruction Following",
     "Hindi Language Quality","English Language Quality","Hindi-English Code Switching","Customer Support Responses",
@@ -98,7 +101,7 @@ def prompt_history(name:str|None=None)->list[dict[str,Any]]:
 
 def create_run(version_id:int,provider_id:str,model:str,actor:str,*,prompt_version_id:int|None=None,
                provider_name:str="",model_version:str="",configuration:dict[str,Any]|None=None)->int:
-    if provider_id not in {"parallel","openai","manual_import"}:raise ValueError("Choose a configured provider or manual import.")
+    if provider_id not in {"parallel","openai","ollama","manual_import"}:raise ValueError("Choose a configured provider or manual import.")
     if provider_id=="parallel" and model!="parallel":raise ValueError("The Parallel integration supports the `parallel` model only.")
     if not isinstance(model,str) or not model.strip() or not isinstance(actor,str) or not actor.strip():raise ValueError("Model identifier and creator label are required.")
     if configuration is not None and not isinstance(configuration,dict):raise ValueError("Run configuration must be a JSON object.")
@@ -180,12 +183,33 @@ def refresh_run_status(run_id:int)->str:
     with connection() as c:c.execute("UPDATE benchmark_runs SET status=?,finished_at=CASE WHEN ? IN ('completed','partial','failed') THEN CURRENT_TIMESTAMP ELSE NULL END WHERE id=?",(status,status,run_id))
     return status
 
+def _provider_adapter(provider_id: str) -> Any:
+    if provider_id == "parallel":
+        return ParallelBenchmarkProvider()
+    if provider_id == "openai":
+        return OpenAIBenchmarkProvider()
+    if provider_id == "ollama":
+        return OllamaBenchmarkProvider()
+    raise ValueError("Unsupported benchmark execution provider.")
+
+
+def _provider_display_name(provider_id: str) -> str:
+    return {
+        "parallel": "Parallel AI (web-grounded research)",
+        "openai": "OpenAI Responses API",
+        "ollama": "Ollama (Local)",
+    }.get(provider_id, provider_id)
+
+
 def execute_run(run_id:int,*,provider:Any=None,progress:Any=None)->dict[str,Any]:
     run=_run(run_id)
-    if run["provider_id"] not in {"parallel","openai"}:raise ValueError("Only a configured API provider can execute a run; use manual import for external model outputs.")
-    adapter=provider or (ParallelBenchmarkProvider() if run["provider_id"]=="parallel" else OpenAIBenchmarkProvider())
+    if run["provider_id"] not in {"parallel","openai","ollama"}:raise ValueError("Only a configured API provider can execute a run; use manual import for external model outputs.")
+    cases=run_cases(run_id)
+    if run["provider_id"]=="ollama" and len(cases)>MAX_OLLAMA_BENCHMARK_CASES:
+        raise ValueError(f"Ollama local benchmark runs are capped at {MAX_OLLAMA_BENCHMARK_CASES} cases per run on an 8 GB host; split larger suites or use an explicit cloud provider.")
+    adapter=provider or _provider_adapter(run["provider_id"])
     with connection() as c:c.execute("UPDATE benchmark_runs SET status='running' WHERE id=?",(run_id,))
-    cases=run_cases(run_id);succeeded=failed=0;errors=[]
+    succeeded=failed=0;errors=[]
     for index,case in enumerate(cases,1):
         latest=_latest_response(case["id"])
         if latest and latest["status"]=="completed":succeeded+=1;continue
@@ -201,7 +225,7 @@ def execute_run(run_id:int,*,provider:Any=None,progress:Any=None)->dict[str,Any]
         except Exception as exc:
             message=str(exc) if isinstance(exc,(ProviderFailure,ValueError)) else f"Provider request failed ({type(exc).__name__})."
             category=exc.kind if isinstance(exc,ProviderFailure) else "provider_error"
-            provider_name="Parallel AI (web-grounded research)" if run["provider_id"]=="parallel" else "OpenAI Responses API"
+            provider_name=_provider_display_name(run["provider_id"])
             failure={"provider_id":run["provider_id"],"provider_name":provider_name,"model":run["requested_model"],"model_version":run["model_version"],"prompt":prompt,"response":"","status":"failed","error_type":category,"error_message":message}
             _save_response(case["id"],failure);failed+=1;errors.append({"test_id":case["example_key"],"error_type":category,"message":message})
         if progress:progress(index,len(cases))
@@ -225,11 +249,11 @@ def retry_failed_case(run_case_id:int,*,provider:Any=None)->int:
     run_id=rows("SELECT run_id FROM benchmark_run_cases WHERE id=?",(run_case_id,))
     if not run_id:raise ValueError("Benchmark case was not found.")
     run=_run(run_id[0]["run_id"])
-    if run["provider_id"] not in {"parallel","openai"}:raise ValueError("Manual import retry means adding a corrected response; a successful response cannot be replaced.")
+    if run["provider_id"] not in {"parallel","openai","ollama"}:raise ValueError("Manual import retry means adding a corrected response; a successful response cannot be replaced.")
     case=next(x for x in run_cases(run["id"]) if x["id"]==run_case_id)
     prev=_latest_response(run_case_id)
     if not prev or prev["status"]!="failed":raise ValueError("Only failed cases can be retried.")
-    prompt=_prompt_for(run,case);adapter=provider or (ParallelBenchmarkProvider() if run["provider_id"]=="parallel" else OpenAIBenchmarkProvider())
+    prompt=_prompt_for(run,case);adapter=provider or _provider_adapter(run["provider_id"])
     try:
         result=adapter.complete(prompt,model=run["requested_model"])
         parallel_id=None
@@ -241,7 +265,7 @@ def retry_failed_case(run_case_id:int,*,provider:Any=None)->int:
         return response_id
     except Exception as exc:
         message=str(exc) if isinstance(exc,(ProviderFailure,ValueError)) else f"Provider request failed ({type(exc).__name__})."
-        response_id=_save_response(run_case_id,{"provider_id":run["provider_id"],"provider_name":"Parallel AI (web-grounded research)" if run["provider_id"]=="parallel" else "OpenAI Responses API","model":run["requested_model"],"prompt":prompt,"status":"failed","error_type":getattr(exc,"kind","provider_error"),"error_message":message})
+        response_id=_save_response(run_case_id,{"provider_id":run["provider_id"],"provider_name":_provider_display_name(run["provider_id"]),"model":run["requested_model"],"prompt":prompt,"status":"failed","error_type":getattr(exc,"kind","provider_error"),"error_message":message})
         refresh_run_status(run["id"])
         return response_id
 

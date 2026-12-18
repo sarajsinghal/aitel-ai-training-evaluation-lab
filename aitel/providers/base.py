@@ -5,6 +5,16 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 
 
+def active_streamlit_secrets() -> Any:
+    """Return active Streamlit secrets when running inside Streamlit without logging or raising."""
+    try:
+        import streamlit as st
+
+        return getattr(st, "secrets", None)
+    except Exception:
+        return None
+
+
 class ProviderFailure(RuntimeError):
     """Safe, credential-free error that can be shown and stored by AITEL."""
 
@@ -39,3 +49,27 @@ def normalize_response(*, provider_id: str, provider_name: str, model: str,
             "timestamp": datetime.now(timezone.utc).isoformat(), "usage": usage or {}, "citations": citations or [],
             "metadata": metadata or {}, "status": status, "error_type": error_type,
             "error_message": error_message}
+
+
+PROVIDER_CAPABILITIES: dict[str, dict[str, Any]] = {
+    "parallel": {
+        "deployment_scope": "cloud",
+        "supports_json_schema": True,
+        "supports_web_grounding": True,
+    },
+    "openai": {
+        "deployment_scope": "cloud",
+        "supports_json_schema": False,
+        "supports_web_grounding": False,
+    },
+    "ollama": {
+        "deployment_scope": "local",
+        "supports_json_schema": True,
+        "supports_web_grounding": False,
+    },
+    "manual_import": {
+        "deployment_scope": "manual",
+        "supports_json_schema": False,
+        "supports_web_grounding": False,
+    },
+}

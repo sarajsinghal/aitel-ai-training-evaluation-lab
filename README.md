@@ -8,17 +8,18 @@ AITEL is an independently developed AI training, evaluation, annotation, languag
 
 - **Compact Grouped Navigation & 35 Routes:** Multi-page `st.navigation` shell across nine workspaces (`Overview`, `AI Evaluation`, `Data & Quality`, `Language Quality`, `Prompt & ML`, `Video Intelligence`, `Model Benchmarking`, `Operations`, and `System`) with a top context bar and dark/light runtime theme adaptation.
 - **AITEL Intelligence Dashboard:** Two-tier operational telemetry strip (four hero cards + four secondary metrics), 90-day multi-series activity trend, recent audit table, and three domain tabs (`Evaluation & Benchmarking`, `Data & Language Quality`, `Training Operations`).
-- **Hindi-English Quality Studio:** Structured intake (Task configuration, Source content, Human correction), language-specific dialect/code-switching/transliteration neutrality controls, 10 core + 2 optional rubric dimensions (`Terminology`, `Formatting`) with unweighted arithmetic mean scoring, severity tags, scorecard charts, and filters.
-- **Annotation Quality Studio:** Compact portfolio action toolbar, real vs. demo scoping, 7-stage independent review and adjudication progress tracking, real-only `reviewer_quality_summary()`, and guideline-versioned agreement / Cohen's kappa metrics (excluding synthetic portfolio records).
-- **AI Evaluation & Model Benchmarking:** Staged Parallel-assisted claim extraction/verification kept strictly separate from human rubric scores, H-vs-A comparison metrics & CSV exports, version-pinned benchmark snapshots, comparability checks, regression deltas, failure analysis, and separate RAG retrieval vs. generation scoring.
+- **Hindi-English Quality Studio:** Structured intake (Task configuration, Source content, Human correction), language-specific dialect/code-switching/transliteration neutrality controls, 10 core + 2 optional rubric dimensions (`Terminology`, `Formatting`) with unweighted arithmetic mean scoring, severity tags, scorecard charts, filters, and optional AI draft suggestions (`AI Suggestion — Requires Human Verification`).
+- **Annotation Quality Studio & Dataset QA:** Canonical 10-category error taxonomy, CSV/JSONL import (`25 MB` / `25,000`-row cap, UTF-8 / UTF-8 BOM, Hindi Unicode preservation, preview validation, SHA-256 deduplication), deterministic script/structural QA rules, independent blind second-annotator review, 7-stage human QA review/correction workflow, formal adjudication, canonical IAA & Hindi-English ordinal weighted-kappa reliability views, and formula-safe exports.
+- **Calibration Workbench & Hybrid AI Assistance:** Blinded calibration attempts against versioned production vs. demo golden datasets, deterministic accuracy/Cohen's kappa/macro-F1/weighted-F1/threshold gates, cohort & longitudinal comparisons, and optional advisory AI explanations defaulting to local **Ollama** (`llama3.2:3b`, 8 GB RAM bounded) with explicit cloud selection for **Parallel AI** (no automatic fallback; mandatory human verification).
+- **AI Evaluation & Model Benchmarking:** Staged Parallel-assisted claim extraction/verification kept strictly separate from human rubric scores, H-vs-A comparison metrics & CSV exports, version-pinned benchmark snapshots (`parallel`, `openai`, bounded `ollama` local runs capped at `25` cases/run, or `manual_import`), regression deltas, failure analysis, and separate RAG retrieval vs. generation scoring.
 - **Video Intelligence Lab:** Eight integrated workflows covering MP4 validation/upload (`200 MB`, `10 min`, `33 MP`, `ftyp` signature), frame-aligned annotations, physical plausibility evaluation, timestamped errors, pairwise preference ranking, versioned rubrics, reports, QA dashboard, and explicit storage/deployment readiness documentation.
 
 ## Technology stack
 
 - **UI & Shell:** Python (`3.11+` / `3.12`), Streamlit (`>=1.68,<2`), native ECharts (`st.echarts_chart`)
 - **Data & ML:** `pandas`, `numpy`, `scikit-learn`, `jsonschema`
-- **Video & Providers:** `opencv-python-headless`, `openai` (OpenAI Responses API + Parallel AI OpenAI-compatible Responses API)
-- **Persistence:** SQLite (`PRAGMA user_version = 6`, foreign keys enabled, `48` tables, `31` indexes, `18` consistency triggers)
+- **Providers & Local AI:** `ollama_provider.py` (Python standard-library HTTP client for local Ollama `/api/tags` & `/api/chat`), `openai` (OpenAI Responses API + Parallel AI OpenAI-compatible Responses API), `opencv-python-headless`
+- **Persistence:** SQLite (`PRAGMA user_version = 11`, `WAL` mode enabled on startup, foreign keys enabled, `54` tables, `45` indexes, `34` consistency triggers)
 
 ## Project architecture
 
@@ -26,8 +27,8 @@ AITEL is an independently developed AI training, evaluation, annotation, languag
 - `app_pages/`: `35` thin route wrapper modules rendered cleanly by `st.navigation`.
 - `aitel/dashboard_ui.py`: Theme tokens, top bar, KPI strips, empty states, status badges, ECharts helpers, Overview dashboard, and `Settings & Providers`.
 - `aitel/workspace_pages.py`: Shared route registry (`NAV_ITEMS`) and workspace page renderers for all modules and the 8 nested Video Intelligence sections.
-- `aitel/`: Modular domain services (`db.py`, `executive_dashboard.py`, `evaluation.py`, `automated_evaluation.py`, `quality_studio.py`, `language_studio.py`, `support_eval.py`, `benchmarking.py`, `rag_evaluation.py`, `video_lab.py`, `ml_lab.py`, `prompt_lab.py`, `annotation.py`, `preference.py`, `validation.py`, `training_ops.py`, `golden_datasets.py`, `calibration.py`, `quality_control.py`, `error_analysis.py`, `operations_dashboard.py`, `parallel_lab.py`, `csv_safety.py`, `providers/`).
-- `tests/`: Automated unit and Streamlit `AppTest` regression suite (`88` tests verified in the v2.1.0 release audit).
+- `aitel/`: Modular domain services (`db.py`, `taxonomy.py`, `dataset_qa.py`, `human_qa.py`, `iaa_reliability.py`, `ai_assist.py`, `executive_dashboard.py`, `evaluation.py`, `automated_evaluation.py`, `quality_studio.py`, `language_studio.py`, `support_eval.py`, `benchmarking.py`, `rag_evaluation.py`, `video_lab.py`, `ml_lab.py`, `prompt_lab.py`, `annotation.py`, `preference.py`, `validation.py`, `training_ops.py`, `golden_datasets.py`, `calibration.py`, `quality_control.py`, `error_analysis.py`, `operations_dashboard.py`, `parallel_lab.py`, `csv_safety.py`, `providers/`).
+- `tests/`: Automated unit and Streamlit `AppTest` regression suite across Phase 1–6 modules (`python -B -m unittest discover -s tests -v`).
 
 ## Local installation & startup
 
@@ -51,10 +52,12 @@ streamlit run app.py
 
 ### Environment variables & optional providers
 
-Copy `.env.example` for reference. AITEL does not automatically parse `.env` files—export variables in your shell or configure Streamlit secrets (`.streamlit/secrets.toml`, excluded from Git):
+Copy `.env.example` for reference. AITEL does not automatically parse `.env` files—export variables in your shell or configure Streamlit secrets (`.streamlit/secrets.toml`, excluded from Git; forwarded automatically across Parallel, OpenAI, and Ollama adapters):
 
 - `AITEL_DATABASE_PATH`: Optional path to the SQLite database file (defaults to `aitel.db` in the project root).
-- `PARALLEL_API_KEY`: Optional key for `Parallel AI Playground`, `Automated Evaluation`, and `parallel` benchmark runs.
+- `AITEL_OLLAMA_BASE_URL`: Optional local Ollama base URL (defaults to `http://localhost:11434`; restricted to loopback unless `AITEL_OLLAMA_ALLOW_REMOTE=1`).
+- `AITEL_OLLAMA_MODEL`: Optional installed local Ollama model (defaults to `llama3.2:3b`; bounded to 2048 default / 4096 opt-in context and 384 output tokens on 8 GB RAM hosts).
+- `PARALLEL_API_KEY`: Optional key for explicit `Parallel AI Playground`, `Automated Evaluation`, `AI Assist` cloud requests, and `parallel` benchmark runs.
 - `OPENAI_API_KEY`: Optional key for `OpenAI Responses API` benchmark runs.
 
 For a minimal live Parallel connectivity test (incurs API usage):
@@ -73,7 +76,12 @@ python -B -m pip check
 python -B -m unittest discover -s tests -v
 ```
 
-Previous v2.1.0 audit baseline: `88/88` tests passed across `11` test modules, covering all `35` routes, all `8` Video Intelligence sections, evaluation isolation, synthetic exclusion, CSV safety, and secret non-disclosure.
+### Security, privacy & deployment caveats
+
+- **No authentication or RBAC:** Sidebar `Reviewer label` values are unauthenticated attribution strings; deploy publicly only as a non-sensitive demonstration app.
+- **Shared ephemeral storage on Streamlit Cloud:** Local `aitel.db` (SQLite) and `media/videos/` are wiped on container restart and shared across all visitors.
+- **AI suggestions are strictly advisory:** Ollama and Parallel AI suggestions require explicit human acceptance, remain isolated in `ai_assistant_suggestions`, and never alter human annotations, gold labels, or deterministic statistics.
+- **Synthetic demo isolation:** Built-in synthetic portfolio datasets and `approved_demo` calibration exercises are excluded from production IAA and human reporting metrics.
 
 ## Streamlit Community Cloud deployment
 

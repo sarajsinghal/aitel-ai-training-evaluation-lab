@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from typing import Any
 import pandas as pd
 import streamlit as st
 import aitel
@@ -12,10 +13,11 @@ from aitel import evaluation as human_evaluation
 from aitel import evaluation
 from aitel import parallel_lab
 from aitel import automated_evaluation
-from aitel import quality_studio, language_studio, support_eval
+from aitel import quality_studio, language_studio, support_eval, dataset_qa, human_qa, iaa_reliability, ai_assist, taxonomy
 from aitel import training_ops, golden_datasets, calibration, quality_control, error_analysis, operations_dashboard, executive_dashboard, dashboard_ui
 from aitel import benchmarking, rag_evaluation
-from aitel.providers import parallel_provider
+from aitel.providers import ollama_provider, parallel_provider
+from aitel.providers.base import ProviderFailure
 from aitel import annotation
 from aitel import preference
 from aitel.validation import validate_json_schema
@@ -84,6 +86,63 @@ def openai_key_is_configured():
     if os.environ.get("OPENAI_API_KEY"): return True
     try: return bool(st.secrets.get("OPENAI_API_KEY"))
     except Exception: return False
+
+def _ollama_status_for_ui(force_refresh: bool = False) -> dict[str, Any]:
+    if force_refresh or "_ollama_health_cache" not in st.session_state:
+        st.session_state["_ollama_health_cache"] = ollama_provider.health_check(timeout=1.5)
+    return st.session_state["_ollama_health_cache"]
+
+def _render_ai_provider_controls(prefix: str, ollama_status: dict[str, Any]) -> tuple[str, str | None, int, bool, int]:
+    """Explicit provider selection without silent cloud/local fallback."""
+    ol_models = [m["name"] for m in (ollama_status.get("models") or [])] or [ollama_provider.DEFAULT_MODEL]
+    pc1, pc2 = st.columns(2, gap="small")
+    provider_id = pc1.radio(
+        "AI provider (explicit selection required; no automatic fallback)",
+        ["ollama", "parallel"],
+        format_func=lambda p: "Ollama (Local · localhost:11434)" if p == "ollama" else "Parallel AI (Cloud · requires PARALLEL_API_KEY)",
+        key=f"{prefix}_ai_provider",
+    )
+    if provider_id == "ollama":
+        if not ollama_status.get("available"):
+            st.warning(f"Local Ollama unavailable: {ollama_status.get('error_message') or 'Start Ollama locally.'}")
+        if st.button("Refresh Ollama status", key=f"{prefix}_refresh_ollama"):
+            _ollama_status_for_ui(force_refresh=True)
+            st.rerun()
+        selected_model = pc2.selectbox("Local Ollama model", ol_models, key=f"{prefix}_ollama_model")
+        oc1, oc2 = st.columns(2, gap="small")
+        extend_ctx = oc1.checkbox("Opt-in 4096 context (default 2048 for 8 GB RAM)", value=False, key=f"{prefix}_ollama_ext_ctx")
+        num_ctx = ollama_provider.MAX_NUM_CTX if extend_ctx else ollama_provider.DEFAULT_NUM_CTX
+        num_predict = int(
+            oc2.number_input(
+                "Output token limit (max 384)",
+                min_value=64,
+                max_value=ollama_provider.MAX_NUM_PREDICT,
+                value=ollama_provider.DEFAULT_NUM_PREDICT,
+                step=32,
+                key=f"{prefix}_ollama_predict",
+            )
+        )
+        return provider_id, selected_model, num_ctx, extend_ctx, num_predict
+    if not parallel_key_is_configured():
+        st.warning("PARALLEL_API_KEY is not configured. Cloud requests will fail cleanly without switching to local models.")
+    pc2.caption("Cloud model: `parallel` (Explicit cloud invocation; incurs provider usage).")
+    return "parallel", "parallel", ollama_provider.DEFAULT_NUM_CTX, False, ollama_provider.DEFAULT_NUM_PREDICT
+
+def _render_ai_feedback_card(item: dict[str, Any], actor: str, key_prefix: str) -> None:
+    """Render an AI-assisted feedback record with explicit Accept/Dismiss review controls."""
+    st.warning(f"**{item['advisory_label']}** · Review status: `{item['status']}`")
+    st.caption(
+        f"Provider: `{item['provider_id']}` (`{item['deployment_scope']}`) · Model: `{item['model_name']}` · "
+        f"Prompt: `{item['prompt_version']}` · Latency: `{item['latency_ms']} ms`"
+    )
+    st.json(item["suggestion"])
+    fc1, fc2 = st.columns(2, gap="small")
+    if fc1.button("Accept feedback", key=f"{key_prefix}_accept_{item['id']}"):
+        ai_assist.mark_suggestion_status(int(item["id"]), "accepted", actor)
+        st.rerun()
+    if fc2.button("Dismiss feedback", key=f"{key_prefix}_dismiss_{item['id']}"):
+        ai_assist.mark_suggestion_status(int(item["id"]), "dismissed", actor)
+        st.rerun()
 
 def dashboard_bar_chart(records, category_field, value_field, alt, *, horizontal=False, height=None, **kwargs):
     return dashboard_ui.dashboard_bar_chart(
@@ -385,71 +444,349 @@ def render_page(page: str, actor: str | None = None) -> None:
             try:
                 imported=quality_studio.import_demo_dataset(); st.success(f"Imported {imported['added']} new examples ({imported['total']} in the portfolio). Prewritten sample decisions are not added as real annotations."); st.rerun()
             except Exception as exc: st.error(str(exc))
-        review_tab,guideline_tab,agreement_tab=st.tabs(["Examples & annotations","Guidelines","Agreement & adjudication"])
+        review_tab,guideline_tab,agreement_tab,import_tab,library_tab=st.tabs(["Examples & annotations","Guidelines","Agreement & adjudication","Dataset import","Dataset library & QA"])
         with review_tab:
-            with st.expander("Create a real review example"):
-                with st.form("quality_example_form"):
-                    example_text=st.text_area("Example text (do not enter personal or sensitive information)",height=100)
-                    ec1,ec2=st.columns(2); example_type=ec1.selectbox("Annotation task type",quality_studio.TASK_TYPES,key="quality_example_type"); example_language=ec2.text_input("Language or variety",value="English")
-                    expected=st.number_input("Expected distinct annotators",min_value=1,max_value=10,value=2)
-                    if st.form_submit_button("Create shared example"):
-                        try: quality_studio.create_example(example_text,example_type,example_language,actor,int(expected)); st.success("Example created."); st.rerun()
-                        except ValueError as exc: st.error(str(exc))
-            fcol1, fcol2 = st.columns(2, gap="small")
-            scope_filter = fcol1.selectbox("Example scope", ["All examples", "Real workspace examples only", "Synthetic demo examples only"], key="quality_scope_filter")
-            type_filter = fcol2.selectbox("Filter task type", ["All"] + list(quality_studio.TASK_TYPES), key="quality_type_filter")
-            all_examples=quality_studio.examples(
-                task_type=None if type_filter == "All" else type_filter,
-                include_demo=(scope_filter != "Real workspace examples only"),
+            st.caption("Reviewer and annotator identities are self-reported workspace labels (no login accounts or role-based access control).")
+            review_mode = st.segmented_control(
+                "Annotation workflow view",
+                ["Standard annotation", "Independent blind review", "Human QA review queue", "Human QA metrics"],
+                default="Standard annotation",
+                key="qa_review_workflow_mode",
             )
-            if scope_filter == "Synthetic demo examples only":
-                all_examples = [x for x in all_examples if x["is_demo"]]
-            if all_examples:
-                selected_example=st.selectbox("Example for review",[x["id"] for x in all_examples],format_func=lambda eid:next(f"{x['example_key']} · {x['task_type']} · {x['language']}"+(" · SYNTHETIC DEMO" if x["is_demo"] else "") for x in all_examples if x["id"]==eid),key="quality_example_select")
-                item=next(x for x in all_examples if x["id"]==selected_example)
-                wf=quality_studio.example_workflow_status(selected_example)
-                if item["is_demo"]:
-                    st.info("Synthetic portfolio example. Included labels and sample decisions are authored demonstration content, not real annotation activity; this example is excluded from agreement statistics.")
-                    st.markdown(f"**Reference label:** `{json.dumps(item['reference_labels'],ensure_ascii=False)}`")
-                    dashboard_ui.data_table(item["demo_decisions"], alt='Authored synthetic sample decisions, separated from real annotation activity')
+            if review_mode in {None, "Standard annotation"}:
+                with st.expander("Create a real review example"):
+                    with st.form("quality_example_form"):
+                        example_text=st.text_area("Example text (do not enter personal or sensitive information)",height=100)
+                        ec1,ec2=st.columns(2); example_type=ec1.selectbox("Annotation task type",quality_studio.TASK_TYPES,key="quality_example_type"); example_language=ec2.text_input("Language or variety",value="English")
+                        expected=st.number_input("Expected distinct annotators",min_value=1,max_value=10,value=2)
+                        if st.form_submit_button("Create shared example"):
+                            try: quality_studio.create_example(example_text,example_type,example_language,actor,int(expected)); st.success("Example created."); st.rerun()
+                            except ValueError as exc: st.error(str(exc))
+                fcol1, fcol2, fcol3 = st.columns(3, gap="small")
+                scope_filter = fcol1.selectbox("Example scope", ["All examples", "Real workspace examples only", "Synthetic demo examples only"], key="quality_scope_filter")
+                type_filter = fcol2.selectbox("Filter task type", ["All"] + list(quality_studio.TASK_TYPES), key="quality_type_filter")
+                saved_datasets = quality_studio.list_datasets(include_demo=(scope_filter != "Real workspace examples only"))
+                ds_options = [None] + [int(d["id"]) for d in saved_datasets]
+                ds_filter = fcol3.selectbox(
+                    "Filter dataset",
+                    ds_options,
+                    format_func=lambda did: "All datasets" if did is None else next(f"{d['name']} ({d['example_count']})" for d in saved_datasets if int(d["id"]) == did),
+                    key="quality_dataset_filter",
+                )
+                all_examples=quality_studio.examples(
+                    task_type=None if type_filter == "All" else type_filter,
+                    include_demo=(scope_filter != "Real workspace examples only"),
+                    dataset_id=ds_filter,
+                )
+                if scope_filter == "Synthetic demo examples only":
+                    all_examples = [x for x in all_examples if x["is_demo"]]
+                if all_examples:
+                    selected_example=st.selectbox("Example for review",[x["id"] for x in all_examples],format_func=lambda eid:next(f"{x['example_key']} · {x['task_type']} · {x['language']}"+(" · SYNTHETIC DEMO" if x["is_demo"] else "") for x in all_examples if x["id"]==eid),key="quality_example_select")
+                    item=next(x for x in all_examples if x["id"]==selected_example)
+                    wf=quality_studio.example_workflow_status(selected_example)
+                    if item["is_demo"]:
+                        st.info("Synthetic portfolio example. Included labels and sample decisions are authored demonstration content, not real annotation activity; this example is excluded from agreement statistics.")
+                        st.markdown(f"**Reference label:** `{json.dumps(item['reference_labels'],ensure_ascii=False)}`")
+                        dashboard_ui.data_table(item["demo_decisions"], alt='Authored synthetic sample decisions, separated from real annotation activity')
+                    else:
+                        st.caption(
+                            f"Review workflow: {wf['distinct_completed_annotators']}/{wf['expected_annotators']} independent completed reviews · "
+                            f"Agreement state: `{wf['agreement_state'].replace('_', ' ')}` · "
+                            f"{'Adjudicated (' + wf['latest_adjudication']['final_label'] + ')' if wf['adjudicated'] else 'Not yet adjudicated'}"
+                        )
+                        if wf["distinct_completed_annotators"] == 1:
+                            st.info("Next action: switch to 'Independent blind review' under a second distinct reviewer label linked to the same guideline version.")
+                    st.markdown("**Input**"); st.write(item["input_text"])
+                    matching=[x for x in quality_studio.guideline_history(item["task_type"]) if x["language"].casefold() in {item["language"].casefold(),"any"}]
+                    if matching:
+                        guideline_id=st.selectbox("Guideline version",[None]+[x["id"] for x in matching],format_func=lambda gid:"No linked guideline" if gid is None else next(f"{x['name']} v{x['version']}" for x in matching if x["id"]==gid),key=f"quality_guideline_{selected_example}")
+                        selected_guideline=next((x for x in matching if x["id"]==guideline_id),None)
+                        if selected_guideline: st.info(selected_guideline["instructions"]); st.json(selected_guideline["label_definitions"])
+                    else: guideline_id=None; st.caption("No saved guideline version for this example type yet. Link one from the Guidelines tab to enable agreement tracking.")
+                    with st.expander("AI Suggestion — Requires Human Verification (advisory only)", expanded=False):
+                        st.warning("AI Suggestion — Requires Human Verification. Local/cloud AI suggestions are stored separately and never create human annotations or affect IAA.")
+                        ol_stat = _ollama_status_for_ui()
+                        if st.button("Refresh local Ollama status", key=f"refresh_ol_ann_{selected_example}"):
+                            ol_stat = _ollama_status_for_ui(force_refresh=True)
+                        p_id, m_id, n_ctx, ext_ctx, n_pred = _render_ai_provider_controls(f"ann_{selected_example}", ol_stat)
+                        if st.button("Generate advisory AI suggestion", key=f"gen_ai_ann_{selected_example}"):
+                            try:
+                                res = ai_assist.suggest_annotation_draft(
+                                    selected_example,
+                                    actor,
+                                    provider_id=p_id,
+                                    model=m_id,
+                                    guideline_id=guideline_id,
+                                    num_ctx=n_ctx,
+                                    allow_extended_context=ext_ctx,
+                                    num_predict=n_pred,
+                                )
+                                st.success(f"Saved AI suggestion #{res['id']} ({res['provider_id']} / {res['model_name']}).")
+                                st.rerun()
+                            except (ProviderFailure, ValueError) as exc:
+                                st.error(str(exc))
+                        saved_sugg = ai_assist.list_suggestions(target_type="quality_example", target_id=selected_example, include_failed=False)
+                        if saved_sugg:
+                            latest_s = saved_sugg[0]
+                            st.info(f"**{latest_s['advisory_label']}** · Provider: `{latest_s['provider_id']}` (`{latest_s['deployment_scope']}`) · Model: `{latest_s['model_name']}` · Prompt: `{latest_s['prompt_version']}` · Latency: `{latest_s['latency_ms']} ms`")
+                            st.json(latest_s["suggestion"])
+                            ab1, ab2 = st.columns(2, gap="small")
+                            if ab1.button("Prefill human annotation form from suggestion", key=f"prefill_ann_{latest_s['id']}"):
+                                ai_assist.mark_suggestion_status(int(latest_s["id"]), "used_as_draft", actor)
+                                sg = latest_s["suggestion"]
+                                st.session_state[f"quality_prefill_{selected_example}"] = {
+                                    "primary_label": str(sg.get("suggested_primary_label") or ""),
+                                    "notes": f"[AI Draft ({latest_s['provider_id']}/{latest_s['model_name']}) reviewed by {actor}] {sg.get('rationale', '')}".strip(),
+                                }
+                                st.success("Prefilled human editor below. Review carefully and click 'Save annotation version' to record a human annotation.")
+                                st.rerun()
+                            if ab2.button("Dismiss suggestion", key=f"dismiss_ann_{latest_s['id']}"):
+                                ai_assist.mark_suggestion_status(int(latest_s["id"]), "dismissed", actor)
+                                st.rerun()
+                    prefill_ann = st.session_state.get(f"quality_prefill_{selected_example}", {})
+                    with st.form(f"quality_annotation_{selected_example}"):
+                        annotator=st.text_input("Annotator identity (record label, not login)",value=actor,key=f"quality_annotator_{selected_example}")
+                        primary_label=st.text_input("Primary categorical label", value=prefill_ann.get("primary_label", ""))
+                        labels_raw=st.text_area("Optional structured labels (JSON object)",value="{}",height=70)
+                        ambiguous=st.checkbox("This example is ambiguous or guideline edge-case")
+                        error_tags=st.multiselect("Observed error categories",quality_studio.ERROR_CATEGORIES)
+                        notes=st.text_area("Annotator notes", value=prefill_ann.get("notes", ""), height=70); evidence=st.text_area("Evidence from the example supporting the label",height=70)
+                        annotation_status=st.radio("Save as",["complete","draft"],horizontal=True)
+                        if st.form_submit_button("Save annotation version"):
+                            try:
+                                structured=json.loads(labels_raw or "{}")
+                                aid=quality_studio.save_annotation(selected_example,annotator,primary_label,structured,notes,evidence,ambiguous,error_tags,guideline_id,annotation_status)
+                                st.success(f"Annotation version saved as record #{aid}."); st.rerun()
+                            except (ValueError,json.JSONDecodeError) as exc: st.error(str(exc))
+                    prior=quality_studio.annotation_history(selected_example)
+                    if prior:
+                        st.markdown("##### Immutable annotation history")
+                        st.dataframe(pd.DataFrame(prior),width="stretch",hide_index=True, alt='Versioned annotations and their evidence')
+                        st.caption("Saving another annotation under the same reviewer creates a new version linked to the prior record.")
+                else: st.info("Create an example or import the clearly marked synthetic portfolio to begin.")
+                h1,h2=st.columns(2)
+                h1.download_button("Export all annotation versions JSONL",quality_studio.export_annotations_jsonl(),"quality_annotations.jsonl","application/jsonl")
+                h2.download_button("Export all annotation versions CSV",quality_studio.export_annotations_csv(),"quality_annotations.csv","text/csv")
+            elif review_mode == "Independent blind review":
+                dashboard_ui.section_header("Independent second-annotator blind review", "Peer labels and rationales remain hidden until you submit an independent annotation.", icon=":material/visibility_off:")
+                blind_examples = quality_studio.examples(include_demo=False)
+                if not blind_examples:
+                    st.info("No real annotation examples available yet. Create or import real examples first.")
                 else:
-                    st.caption(
-                        f"Review workflow: {wf['distinct_completed_annotators']}/{wf['expected_annotators']} independent completed reviews · "
-                        f"Agreement state: `{wf['agreement_state'].replace('_', ' ')}` · "
-                        f"{'Adjudicated (' + wf['latest_adjudication']['final_label'] + ')' if wf['adjudicated'] else 'Not yet adjudicated'}"
+                    ex_id = st.selectbox(
+                        "Select real example for blind review",
+                        [x["id"] for x in blind_examples],
+                        format_func=lambda eid: next(f"{x['example_key']} · {x['task_type']} · {x['language']}" for x in blind_examples if x["id"] == eid),
+                        key="blind_review_example_select",
                     )
-                    if wf["distinct_completed_annotators"] == 1:
-                        st.info("Next action: have a second distinct reviewer (`Reviewer label` in sidebar) submit an independent annotation linked to the same guideline version.")
-                st.markdown("**Input**"); st.write(item["input_text"])
-                matching=[x for x in quality_studio.guideline_history(item["task_type"]) if x["language"].casefold() in {item["language"].casefold(),"any"}]
-                if matching:
-                    guideline_id=st.selectbox("Guideline version",[None]+[x["id"] for x in matching],format_func=lambda gid:"No linked guideline" if gid is None else next(f"{x['name']} v{x['version']}" for x in matching if x["id"]==gid),key=f"quality_guideline_{selected_example}")
-                    selected_guideline=next((x for x in matching if x["id"]==guideline_id),None)
-                    if selected_guideline: st.info(selected_guideline["instructions"]); st.json(selected_guideline["label_definitions"])
-                else: guideline_id=None; st.caption("No saved guideline version for this example type yet. Link one from the Guidelines tab to enable agreement tracking.")
-                with st.form(f"quality_annotation_{selected_example}"):
-                    annotator=st.text_input("Annotator identity (record label, not login)",value=actor,key=f"quality_annotator_{selected_example}")
-                    primary_label=st.text_input("Primary categorical label")
-                    labels_raw=st.text_area("Optional structured labels (JSON object)",value="{}",height=70)
-                    ambiguous=st.checkbox("This example is ambiguous or guideline edge-case")
-                    error_tags=st.multiselect("Observed error categories",quality_studio.ERROR_CATEGORIES)
-                    notes=st.text_area("Annotator notes",height=70); evidence=st.text_area("Evidence from the example supporting the label",height=70)
-                    annotation_status=st.radio("Save as",["complete","draft"],horizontal=True)
-                    if st.form_submit_button("Save annotation version"):
-                        try:
-                            structured=json.loads(labels_raw or "{}")
-                            aid=quality_studio.save_annotation(selected_example,annotator,primary_label,structured,notes,evidence,ambiguous,error_tags,guideline_id,annotation_status)
-                            st.success(f"Annotation version saved as record #{aid}."); st.rerun()
-                        except (ValueError,json.JSONDecodeError) as exc: st.error(str(exc))
-                prior=quality_studio.annotation_history(selected_example)
-                if prior:
-                    st.markdown("##### Immutable annotation history")
-                    st.dataframe(pd.DataFrame(prior),width="stretch",hide_index=True, alt='Versioned annotations and their evidence')
-                    st.caption("Saving another annotation under the same reviewer creates a new version linked to the prior record.")
-            else: st.info("Create an example or import the clearly marked synthetic portfolio to begin.")
-            h1,h2=st.columns(2)
-            h1.download_button("Export all annotation versions JSONL",quality_studio.export_annotations_jsonl(),"quality_annotations.jsonl","application/jsonl")
-            h2.download_button("Export all annotation versions CSV",quality_studio.export_annotations_csv(),"quality_annotations.csv","text/csv")
+                    ctx = human_qa.get_blind_review_context(ex_id, actor)
+                    st.markdown("**Original input text**")
+                    st.write(ctx["example"]["input_text"])
+                    st.caption(f"Task: `{ctx['example']['task_type']}` · Language: `{ctx['example']['language']}` · Active reviewer label: `{ctx['reviewer']}`")
+                    if ctx["blind_mode"]:
+                        st.info(
+                            f"Blind review enforced for `{ctx['reviewer']}`: {ctx['hidden_peer_count']} completed peer annotation(s) are hidden until your independent submission is saved."
+                        )
+                        if ctx["needs_primary_first"]:
+                            st.warning("This example does not have a completed primary annotation yet. Save a primary annotation under Standard annotation first.")
+                        elif ctx["can_submit_independent"]:
+                            guide_choices = ctx["guidelines"]
+                            if not guide_choices:
+                                st.warning("Create a guideline version for this task type before submitting an independent annotation.")
+                            else:
+                                ind_gid = st.selectbox(
+                                    "Guideline version (required)",
+                                    [g["id"] for g in guide_choices],
+                                    format_func=lambda gid: next(f"{g['name']} v{g['version']}" for g in guide_choices if g["id"] == gid),
+                                    key=f"blind_guideline_{ex_id}",
+                                )
+                                sel_g = next(g for g in guide_choices if g["id"] == ind_gid)
+                                st.info(sel_g["instructions"])
+                                st.json(sel_g["label_definitions"])
+                                with st.form(f"independent_blind_form_{ex_id}"):
+                                    ind_label = st.text_input("Independent primary label")
+                                    ind_json = st.text_area("Structured labels (JSON object)", value="{}", height=70)
+                                    ind_ambig = st.checkbox("Mark as ambiguous / guideline edge-case")
+                                    ind_errors = st.multiselect("Observed error categories", taxonomy.CANONICAL_ERROR_CODES)
+                                    ind_notes = st.text_area("Independent notes / rationale", height=70)
+                                    ind_ev = st.text_area("Supporting evidence", height=70)
+                                    if st.form_submit_button("Submit independent annotation", type="primary"):
+                                        try:
+                                            structured = json.loads(ind_json or "{}")
+                                            new_id = human_qa.submit_independent_annotation(
+                                                ex_id,
+                                                actor,
+                                                ind_label,
+                                                structured,
+                                                ind_notes,
+                                                ind_ev,
+                                                ind_ambig,
+                                                ind_errors,
+                                                ind_gid,
+                                            )
+                                            st.success(f"Independent annotation #{new_id} saved. Peer submissions are now unlocked for comparison.")
+                                            st.rerun()
+                                        except (ValueError, json.JSONDecodeError) as exc:
+                                            st.error(str(exc))
+                    else:
+                        if ctx.get("is_primary_author"):
+                            st.warning(f"Reviewer label `{ctx['reviewer']}` already submitted the primary annotation. A different reviewer label is required for independent second annotation.")
+                        st.markdown("##### Your submission")
+                        own = ctx["own_submission"]
+                        st.write(f"**Label:** `{own['primary_label']}` · **Role:** `{own['review_role']}` · **Guideline v{own.get('guideline_version') or '—'}** · **Submitted:** `{own['created_at']}`")
+                        if ctx["peer_submissions"]:
+                            st.markdown("##### Revealed peer annotation(s)")
+                            dashboard_ui.data_table(ctx["peer_submissions"], alt="Revealed peer independent annotations after blind submission")
+            elif review_mode == "Human QA review queue":
+                dashboard_ui.section_header("Human QA review queue & correction workflow", "Human QA decisions remain separate from deterministic automated findings and preserve original annotations.", icon=":material/fact_check:")
+                qf1, qf2, qf3 = st.columns(3, gap="small")
+                q_type = qf1.selectbox("Record type", ["All", "quality_annotation", "language_review"], key="hqa_q_type")
+                q_status = qf2.selectbox("Workflow status", ["All"] + list(human_qa.REVIEW_STATUSES), key="hqa_q_status")
+                q_demo = qf3.checkbox("Include synthetic demo records", value=False, key="hqa_q_demo")
+                queue = human_qa.list_qa_queue(
+                    target_type=None if q_type == "All" else q_type,
+                    review_status=None if q_status == "All" else q_status,
+                    include_demo=q_demo,
+                )
+                dashboard_ui.data_table(
+                    queue,
+                    alt="Human QA review queue with workflow statuses and reviewer assignments",
+                    empty_message="No completed human submissions match the selected filters.",
+                )
+                if queue:
+                    with st.expander("Assign reviewer & manage active assignments"):
+                        assign_target = st.selectbox(
+                            "Submission to assign",
+                            queue,
+                            format_func=lambda q: f"{q['target_type']} #{q['target_id']} · {q['author']} · {q['review_workflow_status']}",
+                            key="hqa_assign_select",
+                        )
+                        with st.form("hqa_assign_form"):
+                            assignee = st.text_input("Assigned reviewer label", value="")
+                            role = st.selectbox("Assignment role", ["qa_review", "adjudication"])
+                            assign_note = st.text_input("Assignment notes")
+                            if st.form_submit_button("Assign review"):
+                                try:
+                                    asg_id = human_qa.assign_review(
+                                        assign_target["target_type"],
+                                        assign_target["target_id"],
+                                        assignee,
+                                        assignment_role=role,
+                                        assigned_by=actor,
+                                        comments=assign_note,
+                                    )
+                                    st.success(f"Assigned review #{asg_id}."); st.rerun()
+                                except ValueError as exc:
+                                    st.error(str(exc))
+                        assignments = human_qa.list_assignments(include_demo=q_demo)
+                        if assignments:
+                            dashboard_ui.data_table(assignments, alt="Reviewer assignment queue and status timestamps")
+                            open_asg = [a for a in assignments if a["review_status"] in {"Pending", "Resubmitted"}]
+                            if open_asg:
+                                start_sel = st.selectbox("Start assignment", open_asg, format_func=lambda a: f"#{a['id']} · {a['target_type']} #{a['target_id']} -> {a['assigned_reviewer']}", key="hqa_start_sel")
+                                if st.button("Mark In Progress", key="hqa_start_btn"):
+                                    try:
+                                        human_qa.start_review(int(start_sel["id"]), actor)
+                                        st.success("Assignment marked In Progress."); st.rerun()
+                                    except ValueError as exc:
+                                        st.error(str(exc))
+                    sel_q = st.selectbox(
+                        "Inspect review detail",
+                        queue,
+                        format_func=lambda q: f"{q['target_type']} #{q['target_id']} · {q['example_key']} · {q['author']} · v{q['version']} ({q['review_workflow_status']})",
+                        key="hqa_detail_select",
+                    )
+                    detail = human_qa.get_review_detail(sel_q["target_type"], sel_q["target_id"])
+                    rec = detail["record"]
+                    st.markdown(f"**Workflow status:** `{rec['review_workflow_status']}` · **Author:** `{rec.get('annotator') or rec.get('evaluator')}` · **Version:** `v{rec['version']}`")
+                    if detail["example"]:
+                        st.markdown("**Original input text**"); st.write(detail["example"]["input_text"])
+                    else:
+                        st.markdown("**Source text**"); st.write(rec.get("source_text", ""))
+                    if detail["guideline"]:
+                        with st.expander(f"Guideline: {detail['guideline']['name']} v{detail['guideline']['version']}"):
+                            st.write(detail["guideline"]["instructions"])
+                            st.json(detail["guideline"]["label_definitions"])
+                    st.json({"submitted_label": rec.get("primary_label") or rec.get("candidate_text"), "labels": rec.get("labels", {}), "notes": rec.get("notes") or rec.get("rationale"), "evidence": rec.get("evidence", "")})
+                    with st.form(f"hqa_decision_form_{sel_q['target_type']}_{sel_q['target_id']}"):
+                        dec = st.selectbox("QA decision", ["Approved", "Rejected", "Correction Requested", "Adjudication Required"])
+                        dc1, dc2 = st.columns(2)
+                        err_cats = dc1.multiselect("Canonical error taxonomy", taxonomy.CANONICAL_ERROR_CODES)
+                        sev = dc2.selectbox("Severity", [None] + list(taxonomy.SEVERITY_LEVELS))
+                        comments = st.text_area("Reviewer comments", height=70)
+                        corr_note = st.text_input("Correction request / decision reason")
+                        if st.form_submit_button("Submit QA decision", type="primary"):
+                            try:
+                                qrid = human_qa.submit_qa_decision(
+                                    sel_q["target_type"],
+                                    sel_q["target_id"],
+                                    actor,
+                                    dec,
+                                    error_categories=err_cats,
+                                    severity=sev,
+                                    comments=comments,
+                                    decision_reason=corr_note,
+                                )
+                                st.success(f"Recorded QA decision #{qrid} ({dec})."); st.rerun()
+                            except ValueError as exc:
+                                st.error(str(exc))
+                    with st.expander("Submit immutable correction version (preserves original)"):
+                        with st.form(f"hqa_correction_form_{sel_q['target_type']}_{sel_q['target_id']}"):
+                            corr_sub = st.text_input("Original author submitting correction", value=str(rec.get("annotator") or rec.get("evaluator") or actor))
+                            corr_reason = st.text_area("Reason for correction", height=70)
+                            if sel_q["target_type"] == "quality_annotation":
+                                corr_label = st.text_input("Updated primary label", value=str(rec.get("primary_label", "")))
+                                corr_notes = st.text_area("Updated notes", value=str(rec.get("notes", "")), height=60)
+                                corr_ev = st.text_area("Updated evidence", value=str(rec.get("evidence", "")), height=60)
+                            else:
+                                corr_label = st.text_input("Corrected Hindi-English text", value=str(rec.get("corrected_text", "")))
+                                corr_notes = st.text_area("Updated rationale", value=str(rec.get("rationale", "")), height=60)
+                                corr_ev = ""
+                            if st.form_submit_button("Submit new correction version"):
+                                try:
+                                    cid = human_qa.submit_correction(
+                                        sel_q["target_type"],
+                                        sel_q["target_id"],
+                                        corr_sub,
+                                        corr_reason,
+                                        primary_label=corr_label if sel_q["target_type"] == "quality_annotation" else "",
+                                        notes=corr_notes if sel_q["target_type"] == "quality_annotation" else "",
+                                        evidence=corr_ev if sel_q["target_type"] == "quality_annotation" else "",
+                                        corrected_text=corr_label if sel_q["target_type"] == "language_review" else "",
+                                        rationale=corr_notes if sel_q["target_type"] == "language_review" else "",
+                                    )
+                                    st.success(f"Saved correction version #{cid}; original version remains preserved."); st.rerun()
+                                except ValueError as exc:
+                                    st.error(str(exc))
+                    st.markdown("##### Version history")
+                    dashboard_ui.data_table(detail["version_history"], alt="Immutable version history preserving original annotations and corrections")
+                    st.markdown("##### Human QA review history")
+                    dashboard_ui.data_table(detail["qa_history"], alt="Audit trail of human QA decisions and comments", empty_message="No QA review decisions recorded for this item yet.")
+            elif review_mode == "Human QA metrics":
+                dashboard_ui.section_header("Human QA workflow metrics", "Computed strictly from real human submissions and QA decisions. Synthetic demos, AI suggestions, and deterministic QA findings are excluded.", icon=":material/monitoring:")
+                hm = human_qa.human_qa_metrics(include_demo=False)
+                dashboard_ui.kpi_grid(
+                    [
+                        {"label": "Submitted annotations", "value": hm["total_annotations_submitted"], "format": "%,d", "icon": ":material/edit_note:"},
+                        {"label": "Pending reviews", "value": hm["pending_reviews"], "format": "%,d", "icon": ":material/schedule:"},
+                        {"label": "Completed reviews", "value": hm["completed_reviews"], "format": "%,d", "icon": ":material/task_alt:"},
+                        {"label": "Approved", "value": hm["approved_annotations"], "format": "%,d", "icon": ":material/check_circle:"},
+                        {"label": "Rejected", "value": hm["rejected_annotations"], "format": "%,d", "icon": ":material/cancel:"},
+                        {"label": "Correction requests", "value": hm["correction_requests"], "format": "%,d", "icon": ":material/build:"},
+                        {"label": "Adjudication cases", "value": hm["adjudication_cases"], "format": "%,d", "icon": ":material/gavel:"},
+                        {"label": "Avg turnaround (hrs)", "value": f"{hm['avg_review_turnaround_hours']:.2f}" if hm["avg_review_turnaround_hours"] is not None else "—", "icon": ":material/timer:"},
+                        {"label": "Correction resubmission rate", "value": f"{hm['correction_resubmission_rate']:.1%}" if hm["correction_resubmission_rate"] is not None else "—", "icon": ":material/replay:"},
+                    ],
+                    columns=3,
+                    min_column_width=180,
+                )
+                st.caption(f"Separate deterministic automated QA findings (not counted as human QA decisions): {hm['separate_automated_findings_count']}")
+                dashboard_ui.section_header("Reviewer workload (real human records)", icon=":material/groups:")
+                dashboard_ui.data_table(
+                    hm["reviewer_workload"],
+                    alt="Human reviewer workload across assignments, QA decisions, independent annotations, and adjudications",
+                    empty_message="No human QA review activity recorded yet.",
+                )
         with guideline_tab:
             st.caption("Guideline edits create a new immutable version; historical annotations keep their original guideline link.")
             with st.form("guideline_builder"):
@@ -477,60 +814,563 @@ def render_page(page: str, actor: str | None = None) -> None:
             st.markdown("**Portfolio guideline coverage**")
             st.json(json.loads(quality_studio.export_demo_dataset())["guidelines"])
         with agreement_tab:
-            agree=quality_studio.agreement_report()
-            dashboard_ui.kpi_grid(
+            st.caption(iaa_reliability.IDENTITY_DISCLAIMER)
+            iaa_view = st.segmented_control(
+                "Agreement & reliability view",
                 [
-                    {"label": "Two-review paired examples", "value": agree["paired_examples"], "format": "%,d", "icon": ":material/compare:"},
-                    {"label": "Exact agreement", "value": f"{agree['exact_agreement']:.1%}" if agree["exact_agreement"] is not None else "—", "icon": ":material/percent:"},
-                    {"label": "Cohen's kappa", "value": f"{agree['cohen_kappa']:.3f}" if agree["cohen_kappa"] is not None else "—", "icon": ":material/analytics:"},
-                    {"label": "Disagreements", "value": agree["disagreement_count"], "format": "%,d", "icon": ":material/report_problem:"},
+                    "IAA Overview",
+                    "Confusion Matrix",
+                    "Hindi-English Reliability",
+                    "Reviewer Pair Reliability",
+                    "Adjudication & AI Explanations",
                 ],
-                columns=4,
-                min_column_width=180,
+                default="IAA Overview",
+                key="iaa_tab_view_mode",
             )
-            if agree["kappa_unavailable_reason"]: st.caption(agree["kappa_unavailable_reason"])
-            for warning in agree["warnings"]: st.warning(warning)
-            st.caption("Agreement includes only saved completed reviews from two distinct annotators on a non-demo example. It is descriptive and is not evidence of annotation quality by itself.")
-            if agree.get("by_guideline_version"):
-                st.markdown("##### Agreement by guideline version")
-                st.dataframe(pd.DataFrame([{k:v.get(k) for k in ("guideline_id","name","version","paired_examples","exact_agreement","cohen_kappa","kappa_unavailable_reason")} for v in agree["by_guideline_version"].values()]),width="stretch",hide_index=True, alt='Agreement metrics grouped by annotation guideline version')
-            if agree["category_agreement"]: st.dataframe(pd.DataFrame([{"Task type":k,**v} for k,v in agree["category_agreement"].items()]),width="stretch",hide_index=True, alt='Agreement metrics grouped by annotation guideline version')
-            if agree["common_error_categories"]: st.dataframe(pd.DataFrame(agree["common_error_categories"]),width="stretch",hide_index=True, alt='Agreement metrics grouped by annotation guideline version')
-            if agree["disagreements"]:
-                selected_disagreement=st.selectbox("Inspect disagreement",[x["example"]["id"] for x in agree["disagreements"]],format_func=lambda eid:next(f"{x['example']['example_key']} · {x['example']['task_type']}" for x in agree["disagreements"] if x["example"]["id"]==eid),key="quality_disagreement")
-                disagreement=next(x for x in agree["disagreements"] if x["example"]["id"]==selected_disagreement)
-                st.write(disagreement["example"]["input_text"])
-                dc1,dc2=st.columns(2)
-                for col,ann in ((dc1,disagreement["annotator_a"]),(dc2,disagreement["annotator_b"])):
-                    col.markdown(f"**{ann['annotator']} · {ann['primary_label']}**"); col.write(ann["evidence"]); col.caption(ann["notes"])
-                annotations=quality_studio.annotation_history(selected_disagreement)
-                complete=[x for x in annotations if x["status"]=="complete"]
-                with st.form("adjudication_form"):
-                    judge=st.text_input("Adjudicator identity",value=actor); final_label=st.text_input("Final reference label")
-                    final_json=st.text_area("Final structured labels (JSON object)","{}",height=70); adjudication_reason=st.text_area("Adjudication rationale",height=90)
-                    if st.form_submit_button("Save adjudication"):
+            af1, af2, af3 = st.columns(3, gap="small")
+            real_ds_iaa = quality_studio.list_datasets(include_demo=False)
+            iaa_ds_filter = af1.selectbox(
+                "Dataset scope",
+                [None] + [int(d["id"]) for d in real_ds_iaa],
+                format_func=lambda did: "All real datasets" if did is None else next(f"{d['name']} (#{d['id']})" for d in real_ds_iaa if int(d["id"]) == did),
+                key="iaa_ds_filter",
+            )
+            all_guides_iaa = quality_studio.guideline_history()
+            iaa_gid_filter = af2.selectbox(
+                "Guideline version",
+                [None] + [int(g["id"]) for g in all_guides_iaa],
+                format_func=lambda gid: "All guidelines" if gid is None else next(f"{g['name']} v{g['version']}" for g in all_guides_iaa if int(g["id"]) == gid),
+                key="iaa_gid_filter",
+            )
+            ver_basis = af3.selectbox(
+                "Version basis",
+                list(iaa_reliability.VERSION_BASES),
+                format_func=lambda b: "Initial independent (pre-QA)" if b == "initial_independent" else "Latest eligible (post-correction)",
+                key="iaa_ver_basis",
+            )
+
+            iaa_init = iaa_reliability.categorical_iaa_report(
+                dataset_id=iaa_ds_filter, guideline_id=iaa_gid_filter, version_basis="initial_independent"
+            )
+            iaa_latest = iaa_reliability.categorical_iaa_report(
+                dataset_id=iaa_ds_filter, guideline_id=iaa_gid_filter, version_basis="latest_eligible"
+            )
+            iaa_rep = iaa_init if ver_basis == "initial_independent" else iaa_latest
+            ov = iaa_rep["overall"]
+            diag = iaa_rep["diagnostics"]
+            mr = ov.get("multi_rater") or {}
+
+            if iaa_view in {None, "IAA Overview"}:
+                dashboard_ui.section_header(
+                    "Inter-Annotator Agreement Overview",
+                    "Real, completed human annotations matching non-null guideline versions only. Synthetic demos, AI suggestions, and rejected records are excluded.",
+                    icon=":material/analytics:",
+                )
+                dashboard_ui.kpi_grid(
+                    [
+                        {"label": "Eligible paired examples", "value": diag["eligible_paired_examples"], "format": "%,d", "icon": ":material/compare:"},
+                        {"label": "Multi-rater items (3+)", "value": diag["multi_rater_examples"], "format": "%,d", "icon": ":material/groups:"},
+                        {"label": "Exact agreement", "value": f"{ov['exact_agreement']:.1%}" if ov.get("exact_agreement") is not None else "Unavailable", "icon": ":material/percent:"},
+                        {"label": "Cohen's kappa", "value": f"{ov['cohen_kappa']:.3f}" if ov.get("cohen_kappa") is not None else "Unavailable", "icon": ":material/analytics:"},
+                        {"label": "Fleiss' kappa", "value": f"{mr['fleiss_kappa']:.3f}" if mr.get("fleiss_kappa") is not None else "Unavailable", "icon": ":material/hub:"},
+                    ],
+                    columns=5,
+                    min_column_width=150,
+                )
+                if ov.get("paired_examples", 0) == 0 and not mr.get("total_reviewer_pairs"):
+                    st.info(
+                        "IAA metrics are unavailable because no real non-demo examples currently have completed annotations "
+                        "from at least two distinct human annotators linked to the same guideline version."
+                    )
+                if ov.get("kappa_unavailable_reason"):
+                    st.caption(ov["kappa_unavailable_reason"])
+                if mr.get("unavailable_reason") and diag["eligible_all_examples"] > 0:
+                    st.caption(f"Multi-rater note: {mr['unavailable_reason']} (Mean pairwise agreement: {mr.get('mean_pairwise_agreement')}; reviewer pairs: {mr.get('total_reviewer_pairs')})")
+                for w in iaa_rep.get("warnings") or []:
+                    st.warning(w)
+
+                st.markdown("##### Initial independent vs. latest eligible comparison")
+                cmp_rows = [
+                    {
+                        "Basis": "Initial independent (pre-QA)",
+                        "Eligible pairs": iaa_init["overall"].get("paired_examples", 0),
+                        "Multi-rater items": iaa_init["diagnostics"]["multi_rater_examples"],
+                        "Exact agreement": f"{iaa_init['overall']['exact_agreement']:.1%}" if iaa_init["overall"].get("exact_agreement") is not None else "Unavailable",
+                        "Cohen's kappa": f"{iaa_init['overall']['cohen_kappa']:.3f}" if iaa_init["overall"].get("cohen_kappa") is not None else "Unavailable",
+                    },
+                    {
+                        "Basis": "Latest eligible (post-correction)",
+                        "Eligible pairs": iaa_latest["overall"].get("paired_examples", 0),
+                        "Multi-rater items": iaa_latest["diagnostics"]["multi_rater_examples"],
+                        "Exact agreement": f"{iaa_latest['overall']['exact_agreement']:.1%}" if iaa_latest["overall"].get("exact_agreement") is not None else "Unavailable",
+                        "Cohen's kappa": f"{iaa_latest['overall']['cohen_kappa']:.3f}" if iaa_latest["overall"].get("cohen_kappa") is not None else "Unavailable",
+                    },
+                ]
+                dashboard_ui.data_table(cmp_rows, alt="Initial independent vs latest eligible IAA comparison")
+
+                st.markdown("##### Eligibility & exclusion diagnostics")
+                diag_rows = [{"Diagnostic": k.replace("_", " ").capitalize(), "Records": v} for k, v in diag.items()]
+                dashboard_ui.data_table(diag_rows, alt="IAA record eligibility and exclusion diagnostics")
+
+                if iaa_rep.get("by_guideline_version"):
+                    st.markdown("##### Breakdown by guideline version")
+                    g_rows = [
+                        {
+                            "Guideline": f"{g.get('guideline_name')} v{g.get('guideline_version')}",
+                            "Eligible items": g["eligible_items"],
+                            "Exact agreement": g["categorical"].get("exact_agreement"),
+                            "Cohen's kappa": g["categorical"].get("cohen_kappa"),
+                            "Fleiss' kappa": g["multi_rater"].get("fleiss_kappa"),
+                            "Note": g["categorical"].get("kappa_unavailable_reason") or "",
+                        }
+                        for g in iaa_rep["by_guideline_version"].values()
+                    ]
+                    dashboard_ui.data_table(g_rows, alt="Per-guideline-version IAA scores")
+
+                dl1, dl2, dl3 = st.columns(3, gap="small")
+                dl1.download_button("Export IAA report CSV", iaa_reliability.export_iaa_csv(iaa_rep), "aitel_iaa_report.csv", "text/csv", width="stretch")
+                dl2.download_button("Export IAA report JSON", iaa_reliability.export_iaa_json(iaa_rep), "aitel_iaa_report.json", "application/json", width="stretch")
+                dl3.download_button("Export IAA report JSONL", iaa_reliability.export_iaa_jsonl(iaa_rep), "aitel_iaa_report.jsonl", "application/jsonl", width="stretch")
+
+            elif iaa_view == "Confusion Matrix":
+                dashboard_ui.section_header("Categorical Confusion Matrix & Per-Class Performance", "Computed over eligible real human pairs matching the selected guideline filter.", icon=":material/grid_on:")
+                cm = ov.get("confusion_matrix") or {}
+                labels = cm.get("labels") or []
+                if not labels or ov.get("paired_examples", 0) == 0:
+                    dashboard_ui.empty_state(
+                        "No paired categorical labels available for confusion matrix construction.",
+                        hint="Annotate real examples by two distinct human annotators linked to the same guideline version.",
+                        icon=":material/grid_on:",
+                    )
+                else:
+                    counts = cm.get("counts") or {}
+                    row_norm = cm.get("row_normalized") or {}
+                    cnt_rows = [{"Actual \\ Predicted": lbl, **{c: (counts.get(lbl) or {}).get(c, 0) for c in labels}} for lbl in labels]
+                    pct_rows = [{"Actual \\ Predicted": lbl, **{c: f"{((row_norm.get(lbl) or {}).get(c, 0.0)):.1%}" for c in labels}} for lbl in labels]
+                    mc1, mc2 = st.columns(2, gap="medium")
+                    with mc1:
+                        st.markdown("**Raw label counts**")
+                        dashboard_ui.data_table(cnt_rows, alt="Pairwise confusion matrix raw counts")
+                    with mc2:
+                        st.markdown("**Row-normalized percentages**")
+                        dashboard_ui.data_table(pct_rows, alt="Pairwise confusion matrix row-normalized percentages")
+
+                    per_lbl = ov.get("per_label") or {}
+                    st.markdown("##### Per-class precision, recall, F1 & binary kappa")
+                    dashboard_ui.data_table(
+                        [{"Label": k, **v} for k, v in per_lbl.items()],
+                        alt="Per-class precision, recall, F1, support, and binary kappa",
+                    )
+                    if ov.get("most_frequent_disagreements"):
+                        st.markdown("##### Most frequent disagreement pairs")
+                        dashboard_ui.data_table(ov["most_frequent_disagreements"], alt="Most frequent pairwise label disagreements")
+                cm1, cm2 = st.columns(2, gap="small")
+                cm1.download_button("Export Confusion Matrix CSV", iaa_reliability.export_confusion_matrix_csv(iaa_rep), "aitel_confusion_matrix.csv", "text/csv", width="stretch")
+                cm2.download_button("Export Confusion Matrix JSON", iaa_reliability.export_confusion_matrix_json(iaa_rep), "aitel_confusion_matrix.json", "application/json", width="stretch")
+
+            elif iaa_view == "Hindi-English Reliability":
+                dashboard_ui.section_header("Hindi-English Ordinal & Rubric Reliability", "Computes exact agreement, ±1 adjacent agreement, MAE, and linear/quadratic weighted kappa over 1–5 scores and 4-level severity. Free-text columns are excluded.", icon=":material/translate:")
+                lang_iaa = iaa_reliability.language_review_iaa_report(
+                    dataset_id=iaa_ds_filter, guideline_id=iaa_gid_filter, version_basis=ver_basis
+                )
+                ldiag = lang_iaa["diagnostics"]
+                if ldiag["eligible_pairs"] == 0:
+                    dashboard_ui.empty_state(
+                        "No paired Hindi-English reviews available yet.",
+                        hint="Have two distinct evaluators submit completed reviews for the same linked example or identical source/candidate pair.",
+                        icon=":material/translate:",
+                    )
+                else:
+                    sev = lang_iaa["severity"]
+                    dashboard_ui.kpi_grid(
+                        [
+                            {"label": "Eligible language pairs", "value": ldiag["eligible_pairs"], "format": "%,d", "icon": ":material/translate:"},
+                            {"label": "Severity exact agreement", "value": f"{sev['exact_agreement']:.1%}" if sev.get("exact_agreement") is not None else "Unavailable", "icon": ":material/percent:"},
+                            {"label": "Severity quadratic kappa", "value": f"{sev['quadratic_weighted_kappa']:.3f}" if sev.get("quadratic_weighted_kappa") is not None else "Unavailable", "icon": ":material/analytics:"},
+                        ],
+                        columns=3,
+                        min_column_width=180,
+                    )
+                    dim_rows = [{"Dimension": ds.get("label", k), **{x: ds.get(x) for x in ("paired_items", "exact_agreement", "adjacent_agreement", "mae", "linear_weighted_kappa", "quadratic_weighted_kappa", "unavailable_reason")}} for k, ds in lang_iaa["dimensions"].items()]
+                    dashboard_ui.data_table(dim_rows, alt="Per-dimension Hindi-English ordinal agreement and weighted kappa")
+                    st.markdown("##### Four-level severity agreement")
+                    dashboard_ui.data_table([{k: sev.get(k) for k in ("paired_items", "exact_agreement", "adjacent_agreement", "mae", "linear_weighted_kappa", "quadratic_weighted_kappa", "unavailable_reason")}], alt="Hindi-English 4-level severity weighted kappa summary")
+                    iss_cat = (lang_iaa.get("issue_categories") or {}).get("per_category") or {}
+                    if iss_cat:
+                        st.markdown("##### Bilingual error-category agreement (binary kappa)")
+                        dashboard_ui.data_table([{"Category": k, **v} for k, v in iss_cat.items() if v.get("both_tagged") or v.get("disagreement_count")], alt="Binary kappa and disagreement counts across bilingual error categories")
+                for w in lang_iaa.get("warnings") or []:
+                    st.warning(w)
+                hl1, hl2 = st.columns(2, gap="small")
+                hl1.download_button("Export Hindi-English IAA CSV", iaa_reliability.export_iaa_csv(lang_iaa), "aitel_hindi_english_iaa.csv", "text/csv", width="stretch")
+                hl2.download_button("Export Hindi-English IAA JSON", iaa_reliability.export_iaa_json(lang_iaa), "aitel_hindi_english_iaa.json", "application/json", width="stretch")
+
+            elif iaa_view == "Reviewer Pair Reliability":
+                dashboard_ui.section_header("Reviewer Pair & Individual Reliability", iaa_reliability.IDENTITY_DISCLAIMER, icon=":material/badge:")
+                rp_rows = iaa_rep.get("reviewer_pairs") or []
+                if not rp_rows:
+                    dashboard_ui.empty_state(
+                        "No distinct human reviewer pairs share an eligible guideline-linked example yet.",
+                        hint="Assign and complete independent reviews from at least two distinct reviewer labels.",
+                        icon=":material/groups:",
+                    )
+                else:
+                    dashboard_ui.data_table(
+                        [{**r, "warnings": "; ".join(r.get("warnings") or [])} for r in rp_rows],
+                        alt="Pairwise reviewer comparison showing shared counts, agreement, Cohen's kappa, and warnings",
+                    )
+                reviewer_rows = quality_studio.reviewer_quality_summary()
+                st.markdown("##### Reviewer activity & peer summary (real records only)")
+                dashboard_ui.data_table(
+                    reviewer_rows,
+                    alt="Per-reviewer annotation quality metrics on real workspace examples",
+                    column_config={
+                        "agreement_rate": st.column_config.NumberColumn("Agreement", format="%.1%"),
+                        "disagreement_rate": st.column_config.NumberColumn("Disagreement", format="%.1%"),
+                    },
+                    empty_message="No real annotation reviews recorded yet.",
+                )
+                re1, re2, re3, re4 = st.columns(4, gap="small")
+                re1.download_button("Reviewer pairs CSV", iaa_reliability.export_reviewer_pairs_csv(iaa_rep), "aitel_reviewer_pairs.csv", "text/csv", width="stretch")
+                re2.download_button("Reviewer pairs JSON", iaa_reliability.export_reviewer_pairs_json(iaa_rep), "aitel_reviewer_pairs.json", "application/json", width="stretch")
+                re3.download_button("Evaluator performance CSV", training_ops.export_performance_csv(), "aitel_evaluator_performance.csv", "text/csv", width="stretch")
+                re4.download_button("Evaluator performance JSON", training_ops.export_performance_json(), "aitel_evaluator_performance.json", "application/json", width="stretch")
+
+            elif iaa_view == "Adjudication & AI Explanations":
+                adj_candidates = human_qa.list_adjudication_candidates(include_demo=False)
+                if adj_candidates:
+                    selected_disagreement=st.selectbox(
+                        "Inspect disagreement or escalated adjudication case",
+                        [x["example"]["id"] for x in adj_candidates],
+                        format_func=lambda eid:next(
+                            f"{x['example']['example_key']} · {x['example']['task_type']}"
+                            + (" · Escalated" if x["escalated"] else " · Disagreement")
+                            for x in adj_candidates if x["example"]["id"]==eid
+                        ),
+                        key="quality_disagreement",
+                    )
+                    disagreement=next(x for x in adj_candidates if x["example"]["id"]==selected_disagreement)
+                    st.write(disagreement["example"]["input_text"])
+                    if disagreement["guidelines"]:
+                        with st.expander("Applicable guidelines"):
+                            for g in disagreement["guidelines"]:
+                                st.markdown(f"**{g['name']} v{g['version']}**"); st.write(g["instructions"])
+                    dc1,dc2=st.columns(2)
+                    for title_prefix, col, ann in (("Annotation A", dc1, disagreement["annotation_a"]), ("Annotation B", dc2, disagreement["annotation_b"])):
+                        col.markdown(f"**{title_prefix}: {ann['annotator']} · `{ann['primary_label']}`**"); col.write(ann["evidence"]); col.caption(ann["notes"])
+                    with st.form("adjudication_form"):
+                        judge=st.text_input("Adjudicator identity",value=actor)
+                        adj_outcome = st.selectbox(
+                            "Adjudication outcome",
+                            list(human_qa.ADJUDICATION_OUTCOMES),
+                            key="adjudication_outcome_select",
+                        )
+                        final_label=st.text_input("Final reference label (optional for accepted_a/b, required for new_adjudicated_annotation)")
+                        final_json=st.text_area("Final structured labels (JSON object)","{}",height=70)
+                        err_attr_cats = st.multiselect("Error attribution categories", taxonomy.CANONICAL_ERROR_CODES)
+                        attr_json = st.text_area("Error attribution details (JSON object)", "{}", height=60)
+                        adjudication_reason=st.text_area("Adjudication rationale",height=90)
+                        if st.form_submit_button("Save adjudication"):
+                            try:
+                                label_data=json.loads(final_json or "{}")
+                                attr_data=json.loads(attr_json or "{}")
+                                if not isinstance(label_data,dict) or not isinstance(attr_data,dict):
+                                    raise ValueError("Structured labels and error attribution must be JSON objects.")
+                                human_qa.submit_adjudication(
+                                    selected_disagreement,
+                                    disagreement["annotation_a"]["id"],
+                                    disagreement["annotation_b"]["id"],
+                                    judge,
+                                    adj_outcome,
+                                    adjudication_reason,
+                                    final_label=final_label,
+                                    final_labels=label_data,
+                                    error_attribution=attr_data,
+                                    error_categories=err_attr_cats,
+                                )
+                                st.success("Adjudication saved; both original annotations remain preserved."); st.rerun()
+                            except (ValueError,json.JSONDecodeError) as exc: st.error(str(exc))
+                else:
+                    dashboard_ui.empty_state("No disagreement or escalated adjudication cases waiting right now.", icon=":material/gavel:")
+                adjudications=quality_studio.adjudication_history()
+                if adjudications:
+                    dashboard_ui.section_header("Saved adjudications", icon=":material/gavel:")
+                    dashboard_ui.data_table(adjudications, alt='Saved annotation adjudication outcomes')
+                st.json({"adjudication_count":overview["adjudication_count"],"outcomes":overview["adjudication_outcomes"]})
+                with st.expander("AI-Assisted Feedback — Requires Human Verification (IAA disagreement explanation)", expanded=False):
+                    st.caption("Explains precomputed Cohen's kappa and sampled disagreements without recalculating metrics or modifying records.")
+                    ol_iaa = _ollama_status_for_ui()
+                    p_id, m_id, n_ctx, ext_ctx, n_pred = _render_ai_provider_controls("iaa_exp", ol_iaa)
+                    if st.button("Explain current IAA results with AI", key="gen_iaa_explain_btn"):
                         try:
-                            label_data=json.loads(final_json or "{}")
-                            if not isinstance(label_data,dict): raise ValueError("Final structured labels must be a JSON object.")
-                            quality_studio.adjudicate(selected_disagreement,disagreement["annotator_a"]["id"],disagreement["annotator_b"]["id"],judge,final_label,label_data,adjudication_reason)
-                            st.success("Adjudication saved as a reference label."); st.rerun()
-                        except (ValueError,json.JSONDecodeError) as exc: st.error(str(exc))
-            adjudications=quality_studio.adjudication_history()
-            if adjudications:
-                dashboard_ui.section_header("Saved adjudications", icon=":material/gavel:")
-                dashboard_ui.data_table(adjudications, alt='Saved annotation adjudication outcomes')
-            reviewer_rows=quality_studio.reviewer_quality_summary()
-            dashboard_ui.section_header("Reviewer quality (real records only)", "Excludes synthetic demo examples. Agreement requires two completed reviews linked to the same guideline version.", icon=":material/badge:")
-            dashboard_ui.data_table(
-                reviewer_rows,
-                alt='Per-reviewer annotation quality metrics on real workspace examples',
-                column_config={
-                    "agreement_rate": st.column_config.NumberColumn("Agreement", format="%.1%"),
-                    "disagreement_rate": st.column_config.NumberColumn("Disagreement", format="%.1%"),
-                },
-                empty_message="No real annotation reviews recorded yet.",
+                            res = ai_assist.explain_iaa_disagreements(
+                                actor,
+                                dataset_id=iaa_ds_filter,
+                                guideline_id=iaa_gid_filter,
+                                version_basis=ver_basis,
+                                provider_id=p_id,
+                                model=m_id,
+                                num_ctx=n_ctx,
+                                allow_extended_context=ext_ctx,
+                                num_predict=n_pred,
+                            )
+                            st.success(f"Saved IAA explanation #{res['id']}.")
+                            st.rerun()
+                        except (ProviderFailure, ValueError) as exc:
+                            st.error(str(exc))
+                    iaa_fbs = ai_assist.list_suggestions(target_type="iaa_report", include_failed=False)
+                    if iaa_fbs:
+                        _render_ai_feedback_card(iaa_fbs[0], actor, "iaa_fb")
+        with import_tab:
+            dashboard_ui.section_header("Upload CSV or JSONL dataset", "Supports UTF-8 and UTF-8 with BOM for Hindi, English, and Hinglish text. Invalid rows are surfaced for review before import.", icon=":material/upload_file:")
+            uploaded = st.file_uploader("Choose a CSV or JSONL file", type=["csv", "jsonl"], key="qa_dataset_upload")
+            real_datasets = quality_studio.list_datasets(include_demo=False)
+            im_mode = st.segmented_control("Import target", ["Create new dataset", "Append to existing dataset"], default="Create new dataset", key="qa_import_mode")
+            target_dataset_id = None
+            new_name = ""; new_desc = ""; new_source = ""; new_lang_scope = "Hindi-English"; new_task_type = "Hindi-English code-switching"; new_prov = "imported_external"; new_guideline_id = None
+            saved_guides = quality_studio.guideline_history()
+            if im_mode == "Append to existing dataset":
+                if real_datasets:
+                    target_dataset_id = st.selectbox("Target dataset", [int(d["id"]) for d in real_datasets], format_func=lambda did: next(f"#{d['id']} · {d['name']} ({d['task_type']})" for d in real_datasets if int(d["id"]) == did), key="qa_import_target_ds")
+                    sel_ds = next(d for d in real_datasets if int(d["id"]) == target_dataset_id)
+                    new_task_type = sel_ds["task_type"]
+                    new_lang_scope = sel_ds["language_scope"]
+                    new_guideline_id = sel_ds.get("guideline_id")
+                else:
+                    st.info("No real datasets exist yet. Switch to 'Create new dataset' to import your first dataset.")
+            else:
+                dc1, dc2 = st.columns(2, gap="small")
+                new_name = dc1.text_input("Dataset name", key="qa_import_ds_name", placeholder="e.g. Hinglish Customer Support Batch 1")
+                new_source = dc2.text_input("Dataset source", key="qa_import_ds_source", placeholder="e.g. internal_hindi_english_v1")
+                dc3, dc4, dc5 = st.columns(3, gap="small")
+                new_task_type = dc3.selectbox("Default task type", quality_studio.TASK_TYPES, index=list(quality_studio.TASK_TYPES).index("Hindi-English code-switching"), key="qa_import_task_type")
+                new_lang_scope = dc4.text_input("Language classification", value="Hindi-English", key="qa_import_lang_scope")
+                new_prov = dc5.selectbox("Provenance", ["imported_external", "human_curated", "adjudicated_reference"], key="qa_import_prov")
+                new_desc = st.text_area("Dataset description", height=70, key="qa_import_ds_desc")
+                matching_guides = [g for g in saved_guides if g["task_type"] == new_task_type]
+                if matching_guides:
+                    new_guideline_id = st.selectbox("Linked guideline version (optional)", [None] + [int(g["id"]) for g in matching_guides], format_func=lambda gid: "No linked guideline" if gid is None else next(f"{g['name']} v{g['version']} ({g.get('validation_mode','advisory')})" for g in matching_guides if int(g["id"]) == gid), key="qa_import_guideline")
+
+            if uploaded is not None:
+                raw_bytes = uploaded.getvalue()
+                try:
+                    parsed_meta = dataset_qa.parse_dataset_bytes(raw_bytes, uploaded.name)
+                    suggested_map = dataset_qa.suggest_column_mapping(parsed_meta["headers"])
+                    with st.expander("Column mapping (uploaded columns → AITEL fields)", expanded=True):
+                        col_options = ["(Unmapped)"] + parsed_meta["headers"]
+                        custom_mapping: dict[str, str] = {}
+                        map_fields = ("input_text", "example_key", "language", "task_type", "annotator", "primary_label", "labels", "notes", "evidence", "error_categories", "source_text", "candidate_text")
+                        mc1, mc2, mc3 = st.columns(3, gap="small")
+                        for idx, field_name in enumerate(map_fields):
+                            target_col = (mc1, mc2, mc3)[idx % 3]
+                            default_col = suggested_map.get(field_name, "(Unmapped)")
+                            default_idx = col_options.index(default_col) if default_col in col_options else 0
+                            chosen_col = target_col.selectbox(field_name, col_options, index=default_idx, key=f"qa_map_{uploaded.name}_{field_name}")
+                            if chosen_col != "(Unmapped)":
+                                custom_mapping[field_name] = chosen_col
+
+                    preview = dataset_qa.preview_import(
+                        raw_bytes,
+                        uploaded.name,
+                        default_task_type=new_task_type,
+                        default_language="Hinglish" if "hinglish" in new_lang_scope.casefold() else "Hindi-English mixed" if "hindi" in new_lang_scope.casefold() else "English",
+                        dataset_id=target_dataset_id,
+                        guideline_id=new_guideline_id,
+                        column_mapping=custom_mapping,
+                    )
+                    dashboard_ui.section_header("Validation results & import preview", f"Format: {preview['file_format'].upper()} · Encoding: {preview['encoding']} · SHA-256: {preview['file_sha256'][:12]}…", icon=":material/preview:")
+                    dashboard_ui.kpi_grid(
+                        [
+                            {"label": "Total rows", "value": preview["total_rows"], "format": "%,d", "icon": ":material/table_rows:"},
+                            {"label": "Valid rows", "value": preview["valid_rows"], "format": "%,d", "icon": ":material/check_circle:"},
+                            {"label": "Invalid rows", "value": preview["invalid_rows"], "format": "%,d", "icon": ":material/error:"},
+                            {"label": "Duplicates", "value": preview["duplicate_rows"], "format": "%,d", "icon": ":material/content_copy:"},
+                        ],
+                        columns=4,
+                        min_column_width=165,
+                    )
+                    if preview["already_imported_file"]:
+                        st.warning("This exact file (matching SHA-256) was already imported into the selected dataset.")
+                    if preview["errors"]:
+                        st.error(f"Found {len(preview['errors'])} row-level validation error(s). Review before confirming import.")
+                        dashboard_ui.data_table(preview["errors"][:100], alt="Row-level validation errors found in uploaded dataset")
+
+                    preview_table = [
+                        {
+                            "row": r["row_number"],
+                            "status": r["status"],
+                            "language": r["mapped"]["language"],
+                            "script_profile": r["script_profile"],
+                            "input_text": r["mapped"]["input_text"][:140],
+                            "primary_label": r["mapped"]["primary_label"],
+                            "errors": "; ".join(e["message"] for e in r["errors"]),
+                            "warnings": "; ".join(w["message"] for w in r["warnings"]),
+                        }
+                        for r in preview["rows"][:200]
+                    ]
+                    dashboard_ui.data_table(preview_table, alt="Preview of parsed uploaded dataset rows with validation and script profile")
+                    st.caption("Script detection identifies Devanagari vs. Latin characters and never classifies Romanized Hindi (Hinglish) as English automatically.")
+
+                    ic1, ic2, ic3 = st.columns(3, gap="small")
+                    allow_partial = ic1.checkbox("Allow partial import (skip invalid rows)", value=False, key="qa_allow_partial")
+                    skip_dups = ic2.checkbox("Skip duplicate records", value=True, key="qa_skip_dups")
+                    run_qa_after = ic3.checkbox("Run deterministic QA checks after import", value=True, key="qa_run_after")
+                    if st.button("Confirm dataset import", type="primary", icon=":material/publish:", key="qa_confirm_import"):
+                        try:
+                            res = dataset_qa.import_dataset(
+                                raw_bytes,
+                                uploaded.name,
+                                actor,
+                                dataset_id=target_dataset_id,
+                                dataset_name=new_name,
+                                description=new_desc,
+                                language_scope=new_lang_scope,
+                                task_type=new_task_type,
+                                source_name=new_source or uploaded.name,
+                                provenance_type=new_prov,
+                                guideline_id=new_guideline_id,
+                                column_mapping=custom_mapping,
+                                allow_partial=allow_partial,
+                                skip_duplicates=skip_dups,
+                                run_qa=run_qa_after,
+                            )
+                            st.success(
+                                f"Imported {res['imported_examples']} record(s) into dataset #{res['dataset_id']} "
+                                f"({res['import_status']}; validation: {res['validation_status']})."
+                            )
+                            st.rerun()
+                        except ValueError as exc:
+                            st.error(str(exc))
+                except ValueError as exc:
+                    st.error(str(exc))
+            else:
+                st.info("Upload a UTF-8 or UTF-8-BOM CSV or JSONL file to preview records, inspect row-level validation, and import.")
+
+        with library_tab:
+            dashboard_ui.section_header("Dataset library & deterministic QA", "Search imported datasets, inspect records, review rule-based QA findings, and export data.", icon=":material/folder_managed:")
+            lf1, lf2, lf3, lf4 = st.columns(4, gap="small")
+            ds_query = lf1.text_input("Search datasets", placeholder="Name, source, description", key="qa_lib_search")
+            ds_lang = lf2.selectbox("Language scope", ["All", "Hindi-English", "Hindi", "Hinglish", "English"], key="qa_lib_lang")
+            ds_imp_st = lf3.selectbox("Import status", ["All", "manual", "imported", "partial", "failed"], key="qa_lib_imp")
+            ds_val_st = lf4.selectbox("Validation status", ["All", "not_run", "valid", "warnings", "failed"], key="qa_lib_val")
+            lib_datasets = dataset_qa.search_datasets(
+                query=ds_query,
+                language_scope=ds_lang,
+                import_status=ds_imp_st,
+                validation_status=ds_val_st,
+                include_demo=True,
             )
-            st.json({"adjudication_count":overview["adjudication_count"],"outcomes":overview["adjudication_outcomes"]})
+            if lib_datasets:
+                lib_table = [
+                    {
+                        "id": d["id"],
+                        "name": d["name"],
+                        "task_type": d["task_type"],
+                        "language_scope": d["language_scope"],
+                        "source_name": d.get("source_name") or "—",
+                        "records": d.get("example_count", 0),
+                        "import_status": d.get("import_status", "manual"),
+                        "validation_status": d.get("validation_status", "not_run"),
+                        "open_findings": d.get("open_findings_count", 0),
+                        "created_at": d["created_at"],
+                    }
+                    for d in lib_datasets
+                ]
+                dashboard_ui.data_table(lib_table, alt="Registered and imported annotation datasets with record counts and QA status")
+                sel_ds_id = st.selectbox(
+                    "Inspect dataset",
+                    [int(d["id"]) for d in lib_datasets],
+                    format_func=lambda did: next(f"#{d['id']} · {d['name']} · {d.get('example_count', 0)} records" for d in lib_datasets if int(d["id"]) == did),
+                    key="qa_lib_select_ds",
+                )
+                ds_detail = dataset_qa.get_dataset(sel_ds_id)
+                qa_btn_col1, qa_btn_col2 = st.columns([1, 3], gap="small")
+                if qa_btn_col1.button("Run deterministic QA checks", type="primary", icon=":material/rule:", key="qa_run_ds_checks"):
+                    qa_res = dataset_qa.run_dataset_qa(sel_ds_id, actor=actor, include_demo=bool(ds_detail and ds_detail["is_demo"]))
+                    st.success(f"QA scan complete: {qa_res['active_findings']} active finding(s), {qa_res['auto_resolved']} auto-resolved.")
+                    st.rerun()
+                qa_btn_col2.caption("Deterministic rules check required fields, labels, language tags, duplicates, guidelines, Hindi-English script anomalies, and Unicode integrity without modifying records.")
+
+                records = dataset_qa.dataset_records(sel_ds_id)
+                st.markdown("##### Dataset record viewer")
+                dashboard_ui.data_table(records, alt="Records belonging to the selected annotation dataset", empty_message="No records in this dataset yet.")
+                if ds_detail and ds_detail.get("imports"):
+                    st.markdown("##### Import history")
+                    dashboard_ui.data_table(
+                        [{k: v for k, v in imp.items() if k not in ("column_mapping", "validation_summary")} for imp in ds_detail["imports"]],
+                        alt="Dataset CSV and JSONL import history",
+                    )
+
+                st.markdown("##### Deterministic QA findings")
+                qf1, qf2, qf3 = st.columns(3, gap="small")
+                f_sev = qf1.selectbox("Severity", ["All", "critical", "major", "minor"], key="qa_find_sev")
+                f_st = qf2.selectbox("Review status", ["All", "open", "acknowledged", "resolved", "dismissed"], key="qa_find_status")
+                f_cat = qf3.selectbox("Error category", ["All"] + list(taxonomy.CANONICAL_ERROR_CODES), key="qa_find_cat")
+                findings = dataset_qa.list_qa_findings(
+                    dataset_id=sel_ds_id,
+                    severity=f_sev,
+                    review_status=f_st,
+                    error_category=f_cat,
+                    include_demo=bool(ds_detail and ds_detail["is_demo"]),
+                )
+                dashboard_ui.data_table(findings, alt="Deterministic QA findings for the selected dataset", empty_message="No matching deterministic QA findings.")
+                if findings:
+                    with st.form("qa_finding_status_form"):
+                        fc1, fc2 = st.columns(2, gap="small")
+                        chosen_finding = fc1.selectbox("Finding to update", [int(f["id"]) for f in findings], format_func=lambda fid: next(f"#{f['id']} · {f['severity']} · {f['rule_code']} ({f['review_status']})" for f in findings if int(f["id"]) == fid))
+                        new_finding_status = fc2.selectbox("New review status", ["acknowledged", "resolved", "dismissed", "open"])
+                        if st.form_submit_button("Update finding status"):
+                            try:
+                                dataset_qa.update_finding_status(chosen_finding, new_finding_status, actor)
+                                st.success("QA finding status updated.")
+                                st.rerun()
+                            except ValueError as exc:
+                                st.error(str(exc))
+                    with st.expander("AI Suggestion — Requires Human Verification (single-record QA explanation)", expanded=False):
+                        st.caption("Generates an advisory triage note for one deterministic QA finding without altering deterministic rules or finding status.")
+                        ol_qa = _ollama_status_for_ui()
+                        p_id, m_id, n_ctx, ext_ctx, n_pred = _render_ai_provider_controls(f"dqa_{sel_ds_id}", ol_qa)
+                        explain_fid = st.selectbox(
+                            "Finding to explain (single record)",
+                            [int(f["id"]) for f in findings],
+                            format_func=lambda fid: next(f"#{f['id']} · {f['severity']} · {f['rule_code']}" for f in findings if int(f["id"]) == fid),
+                            key=f"ai_explain_fid_{sel_ds_id}",
+                        )
+                        if st.button("Explain selected finding with AI", key=f"ai_explain_btn_{sel_ds_id}"):
+                            try:
+                                exp = ai_assist.explain_dataset_qa_finding(
+                                    explain_fid,
+                                    actor,
+                                    provider_id=p_id,
+                                    model=m_id,
+                                    num_ctx=n_ctx,
+                                    allow_extended_context=ext_ctx,
+                                    num_predict=n_pred,
+                                )
+                                st.success(f"Saved AI explanation #{exp['id']}.")
+                                st.rerun()
+                            except (ProviderFailure, ValueError) as exc:
+                                st.error(str(exc))
+                        saved_qae = ai_assist.list_suggestions(target_type="dataset_qa_finding", target_id=explain_fid, include_failed=False)
+                        if saved_qae:
+                            top_e = saved_qae[0]
+                            st.info(f"**{top_e['advisory_label']}** · `{top_e['provider_id']}` / `{top_e['model_name']}` · `{top_e['latency_ms']} ms`")
+                            st.json(top_e["suggestion"])
+
+                st.markdown("##### Dataset & QA exports")
+                ex_row1 = st.columns(4, gap="small")
+                ex_row1[0].download_button("Dataset CSV", dataset_qa.export_dataset_csv(sel_ds_id), f"dataset_{sel_ds_id}.csv", "text/csv", width="stretch")
+                ex_row1[1].download_button("Dataset JSONL", dataset_qa.export_dataset_jsonl(sel_ds_id), f"dataset_{sel_ds_id}.jsonl", "application/jsonl", width="stretch")
+                ex_row1[2].download_button("Metadata JSON", dataset_qa.export_dataset_metadata_json(sel_ds_id), f"dataset_{sel_ds_id}_metadata.json", "application/json", width="stretch")
+                ex_row1[3].download_button("Metadata CSV", dataset_qa.export_dataset_metadata_csv(sel_ds_id), f"dataset_{sel_ds_id}_metadata.csv", "text/csv", width="stretch")
+                ex_row2 = st.columns(4, gap="small")
+                ex_row2[0].download_button("QA findings CSV", dataset_qa.export_qa_findings_csv(dataset_id=sel_ds_id, include_demo=bool(ds_detail and ds_detail["is_demo"])), f"dataset_{sel_ds_id}_qa_findings.csv", "text/csv", width="stretch")
+                ex_row2[1].download_button("QA findings JSONL", dataset_qa.export_qa_findings_jsonl(dataset_id=sel_ds_id, include_demo=bool(ds_detail and ds_detail["is_demo"])), f"dataset_{sel_ds_id}_qa_findings.jsonl", "application/jsonl", width="stretch")
+                ex_row2[2].download_button("Annotation status CSV", dataset_qa.export_annotation_status_csv(dataset_id=sel_ds_id, include_demo=bool(ds_detail and ds_detail["is_demo"])), f"dataset_{sel_ds_id}_status.csv", "text/csv", width="stretch")
+                ex_row2[3].download_button("Error taxonomy CSV", dataset_qa.export_error_taxonomy_csv(), "aitel_error_taxonomy.csv", "text/csv", width="stretch")
+                st.download_button("Error taxonomy JSON", dataset_qa.export_error_taxonomy_json(), "aitel_error_taxonomy.json", "application/json")
+            else:
+                dashboard_ui.empty_state("No annotation datasets match these filters.", hint="Use the 'Dataset import' tab to upload a CSV or JSONL dataset.", icon=":material/folder_managed:")
     elif page=="Customer Support Evaluation":
         dashboard_ui.page_header(
             "Customer Support AI Evaluation",
@@ -632,6 +1472,22 @@ def render_page(page: str, actor: str | None = None) -> None:
                 dashboard_ui.empty_state("No language issues have been tagged yet.", icon=":material/label_off:")
         dashboard_ui.section_header("Adjudication outcomes", icon=":material/gavel:")
         st.json({"saved_adjudications":overview["adjudication_count"],"final_label_outcomes":overview["adjudication_outcomes"]})
+        dashboard_ui.section_header("Human QA review metrics (real human records only)", "Separated from AI evaluation scores, synthetic demo examples, and automated QA findings.", icon=":material/fact_check:")
+        hm = human_qa.human_qa_metrics(include_demo=False)
+        dashboard_ui.kpi_grid(
+            [
+                {"label": "Approved annotations", "value": hm["approved_annotations"], "format": "%,d", "icon": ":material/check_circle:"},
+                {"label": "Rejected annotations", "value": hm["rejected_annotations"], "format": "%,d", "icon": ":material/cancel:"},
+                {"label": "Correction requests", "value": hm["correction_requests"], "format": "%,d", "icon": ":material/build:"},
+                {"label": "Adjudication cases", "value": hm["adjudication_cases"], "format": "%,d", "icon": ":material/gavel:"},
+                {"label": "Avg review turnaround (hrs)", "value": f"{hm['avg_review_turnaround_hours']:.2f}" if hm["avg_review_turnaround_hours"] is not None else "—", "icon": ":material/timer:"},
+                {"label": "Correction resubmission rate", "value": f"{hm['correction_resubmission_rate']:.1%}" if hm["correction_resubmission_rate"] is not None else "—", "icon": ":material/replay:"},
+            ],
+            columns=3,
+            min_column_width=180,
+        )
+        dashboard_ui.data_table(hm["reviewer_workload"], alt="Human QA reviewer workload and review activity", empty_message="No human QA review activity recorded yet.")
+        st.caption(f"Deterministic automated QA findings (tracked separately): {hm['separate_automated_findings_count']}")
         dashboard_ui.section_header("Customer-support evaluation", icon=":material/support_agent:")
         dashboard_ui.kpi_grid([{"label": "Saved rubric evaluations", "value": support["evaluation_count"], "format": "%,d", "icon": ":material/support_agent:"}], columns=1, min_column_width=220)
         support_rows=[{"Criterion": support_eval.LABELS[k], "Mean score": round(v, 2) if v is not None else None} for k, v in support["mean_scores"].items()]
@@ -914,6 +1770,30 @@ def render_page(page: str, actor: str | None = None) -> None:
             ex1,ex2=st.columns(2)
             ex1.download_button("Export human evaluations JSONL",human_evaluation.export_jsonl(),"human_evaluations.jsonl","application/jsonl")
             ex2.download_button("Export human evaluations CSV",human_evaluation.export_csv(),"human_evaluations.csv","text/csv")
+            with st.expander("AI-Assisted Feedback — Requires Human Verification (evaluation report explanation)", expanded=False):
+                st.caption("Summarizes strengths and weaknesses of a saved evaluation record without changing saved scores.")
+                ol_ev = _ollama_status_for_ui()
+                p_id, m_id, n_ctx, ext_ctx, n_pred = _render_ai_provider_controls("eval_rep", ol_ev)
+                exp_eid = st.selectbox("Saved human evaluation to explain", [e["id"] for e in evaluation_rows], key="ai_eval_exp_id")
+                if st.button("Explain selected evaluation report", key="gen_eval_exp_btn"):
+                    try:
+                        res = ai_assist.explain_evaluation_report(
+                            "human_evaluation",
+                            exp_eid,
+                            actor,
+                            provider_id=p_id,
+                            model=m_id,
+                            num_ctx=n_ctx,
+                            allow_extended_context=ext_ctx,
+                            num_predict=n_pred,
+                        )
+                        st.success(f"Saved evaluation explanation #{res['id']}.")
+                        st.rerun()
+                    except (ProviderFailure, ValueError) as exc:
+                        st.error(str(exc))
+                ev_fbs = ai_assist.list_suggestions(target_type="evaluation_report", target_id=exp_eid, include_failed=False)
+                if ev_fbs:
+                    _render_ai_feedback_card(ev_fbs[0], actor, "ev_fb")
     elif page=="Parallel AI Playground":
         dashboard_ui.page_header(
             "Parallel AI Playground",
@@ -1057,6 +1937,54 @@ def render_page(page: str, actor: str | None = None) -> None:
                     st.caption(f"Source: {source_ex}")
                     st.caption(f"Candidate: {candidate_ex}")
             st.caption("Do not penalize valid Hindi/English dialect, transliteration, or context-appropriate code-switching merely because it differs from one preferred phrasing.")
+        with st.expander("AI Suggestion — Requires Human Verification (bilingual pre-review draft)", expanded=False):
+            st.warning("AI Suggestion — Requires Human Verification. Advisory suggestions never create saved language reviews unless you explicitly submit the human rubric form below.")
+            ol_lang = _ollama_status_for_ui()
+            if st.button("Refresh local Ollama status", key="refresh_ol_lang"):
+                ol_lang = _ollama_status_for_ui(force_refresh=True)
+            lp_id, lm_id, ln_ctx, lext_ctx, ln_pred = _render_ai_provider_controls("lang_studio", ol_lang)
+            ai_col1, ai_col2 = st.columns(2, gap="small")
+            ai_dir = ai_col1.selectbox("Direction (for AI draft)", language_studio.DIRECTIONS, key="lang_ai_dir")
+            ai_style = ai_col2.selectbox("Style (for AI draft)", language_studio.STYLES, key="lang_ai_style")
+            ai_src = st.text_area("Source text (for AI draft)", value=st.session_state.get("lang_prefill_source", ""), height=80, key="lang_ai_src")
+            ai_cand = st.text_area("Candidate text (for AI draft)", value=st.session_state.get("lang_prefill_candidate", ""), height=80, key="lang_ai_cand")
+            if st.button("Generate advisory bilingual suggestion", key="gen_ai_lang_btn"):
+                try:
+                    l_res = ai_assist.suggest_language_quality(
+                        ai_src,
+                        ai_cand,
+                        ai_dir,
+                        ai_style,
+                        actor,
+                        provider_id=lp_id,
+                        model=lm_id,
+                        num_ctx=ln_ctx,
+                        allow_extended_context=lext_ctx,
+                        num_predict=ln_pred,
+                    )
+                    st.session_state["lang_last_ai_id"] = l_res["id"]
+                    st.session_state["lang_prefill_source"] = ai_src
+                    st.session_state["lang_prefill_candidate"] = ai_cand
+                    st.success(f"Saved advisory suggestion #{l_res['id']} ({l_res['provider_id']} / {l_res['model_name']}).")
+                    st.rerun()
+                except (ProviderFailure, ValueError) as exc:
+                    st.error(str(exc))
+            lang_suggs = ai_assist.list_suggestions(target_type="language_review_draft", include_failed=False)
+            if lang_suggs:
+                top_l = lang_suggs[0]
+                st.info(f"**{top_l['advisory_label']}** · `{top_l['provider_id']}` (`{top_l['deployment_scope']}`) · `{top_l['model_name']}` · `{top_l['prompt_version']}` · `{top_l['latency_ms']} ms`")
+                st.json(top_l["suggestion"])
+                lb1, lb2 = st.columns(2, gap="small")
+                if lb1.button("Prefill human editor", key=f"prefill_lang_{top_l['id']}"):
+                    ai_assist.mark_suggestion_status(int(top_l["id"]), "used_as_draft", actor)
+                    lsg = top_l["suggestion"]
+                    st.session_state["lang_prefill_correction"] = str(lsg.get("suggested_corrected_text") or "")
+                    st.session_state["lang_prefill_rationale"] = f"[AI Draft ({top_l['provider_id']}/{top_l['model_name']}) reviewed by {actor}] {lsg.get('rationale', '')}".strip()
+                    st.success("Prefilled human editor below. Score all 10 criteria and submit to save a human language review.")
+                    st.rerun()
+                if lb2.button("Dismiss suggestion", key=f"dismiss_lang_{top_l['id']}"):
+                    ai_assist.mark_suggestion_status(int(top_l["id"]), "dismissed", actor)
+                    st.rerun()
         with st.form("language_quality_form"):
             st.markdown("##### 1 · Task configuration")
             tc1, tc2, tc3 = st.columns(3, gap="small")
@@ -1069,10 +1997,10 @@ def render_page(page: str, actor: str | None = None) -> None:
 
             st.markdown("##### 2 · Source content & human correction")
             lc1,lc2=st.columns(2, gap="small")
-            source=lc1.text_area("Original text or intended meaning",height=130)
-            candidate=lc2.text_area("Candidate translation / transcript",height=130)
+            source=lc1.text_area("Original text or intended meaning", value=st.session_state.get("lang_prefill_source", ""), height=130)
+            candidate=lc2.text_area("Candidate translation / transcript", value=st.session_state.get("lang_prefill_candidate", ""), height=130)
             hc1,hc2=st.columns(2, gap="small")
-            pref_translation=hc1.text_area("Preferred translation (optional)",height=95)
+            pref_translation=hc1.text_area("Preferred translation (optional)", value=st.session_state.get("lang_prefill_correction", ""), height=95)
             corr_transcript=hc2.text_area("Corrected transcript (optional)",height=95)
             reviewer_comments=st.text_input("Optional correction summary / reviewer comment")
 
@@ -1106,7 +2034,7 @@ def render_page(page: str, actor: str | None = None) -> None:
             sc1, sc2 = st.columns([1, 2], gap="small")
             severity=sc1.selectbox("Overall severity classification",language_studio.SEVERITIES,key="lang_severity")
             issues=sc2.multiselect("Observed issue categories",language_studio.ISSUES)
-            rationale=st.text_area("Evaluation justification & overall reviewer feedback",height=90)
+            rationale=st.text_area("Evaluation justification & overall reviewer feedback", value=st.session_state.get("lang_prefill_rationale", ""), height=90)
             if st.form_submit_button("Save language review", type="primary"):
                 try:
                     if any(v is None for v in scores.values()): raise ValueError("Choose a 1–5 score for all ten core criteria.")
@@ -1381,11 +2309,17 @@ def render_page(page: str, actor: str | None = None) -> None:
     elif page=="Response Collection":
         dashboard_ui.page_header("Benchmark Response Collection", "Create immutable dataset run snapshots and collect API or manual model responses.", icon=":material/download:")
         approved=rows("SELECT v.id,v.version_number,v.status,d.name,p.category FROM golden_dataset_versions v JOIN golden_datasets d ON d.id=v.dataset_id JOIN benchmark_profiles p ON p.version_id=v.id WHERE v.status IN ('approved','approved_demo') ORDER BY d.name,v.version_number DESC")
+        ol_bench = _ollama_status_for_ui()
         with st.form("create_benchmark_run"):
             version=st.selectbox("Approved benchmark version",approved,format_func=lambda v:f"{v['name']} · v{v['version_number']} · {v['status']} · {v['category']}") if approved else None
-            providers=["manual_import"]+( ["parallel"] if parallel_key_is_configured() else [] )+( ["openai"] if openai_key_is_configured() else [] )
-            provider_id=st.selectbox("Response source",providers,format_func=lambda x:"Parallel AI (web-grounded research; `parallel` model only)" if x=="parallel" else "OpenAI Responses API" if x=="openai" else "Manual response import")
-            model=st.text_input("Model identifier", "parallel" if provider_id=="parallel" else "vendor/model-version")
+            providers=["manual_import"]+( ["ollama"] if ol_bench.get("available") else [] )+( ["parallel"] if parallel_key_is_configured() else [] )+( ["openai"] if openai_key_is_configured() else [] )
+            provider_id=st.selectbox(
+                "Response source",
+                providers,
+                format_func=lambda x:"Parallel AI (web-grounded research; `parallel` model only)" if x=="parallel" else "OpenAI Responses API" if x=="openai" else "Ollama (Local · localhost:11434)" if x=="ollama" else "Manual response import",
+            )
+            default_ol_model = (ol_bench.get("models") or [{}])[0].get("name", ollama_provider.DEFAULT_MODEL) if ol_bench.get("models") else ollama_provider.DEFAULT_MODEL
+            model=st.text_input("Model identifier", "parallel" if provider_id=="parallel" else (default_ol_model if provider_id=="ollama" else "vendor/model-version"))
             prompts=benchmarking.prompt_history();prompt_version=st.selectbox("Prompt version (optional)",[None]+prompts,format_func=lambda p:"No saved prompt instructions" if p is None else f"{p['prompt_name']} v{p['version']}")
             model_version=st.text_input("Model version / release label (optional)");start=st.form_submit_button("Create run with exact dataset snapshot",disabled=not approved)
             if start:
@@ -1410,9 +2344,12 @@ def render_page(page: str, actor: str | None = None) -> None:
                 min_column_width=175,
             )
             for warning in detail["warnings"]:st.info(warning)
-            if run["provider_id"] in {"parallel","openai"}:
-                provider_label="Parallel" if run["provider_id"]=="parallel" else "OpenAI"
-                st.warning(f"Running the batch can make up to {len(detail['cases'])} {provider_label} API requests and may incur account usage. Only use the explicit run button when you intend to send these prompts.")
+            if run["provider_id"] in {"parallel","openai","ollama"}:
+                provider_label="Parallel" if run["provider_id"]=="parallel" else ("OpenAI" if run["provider_id"]=="openai" else "Ollama (Local)")
+                if run["provider_id"] == "ollama":
+                    st.info(f"Running {len(detail['cases'])} sequential local request(s) via Ollama (`{run['requested_model']}`). On 8 GB RAM hosts, each item runs one at a time cleanly with no cloud API charges.")
+                else:
+                    st.warning(f"Running the batch can make up to {len(detail['cases'])} {provider_label} API requests and may incur account usage. Only use the explicit run button when you intend to send these prompts.")
                 if run["provider_id"]=="parallel":st.caption("After collection, use Evaluation → Automated Evaluation for the existing claim-verification workflow. Linked findings appear in benchmark reports and comparisons.")
                 if st.button("Run queued cases / retry failed cases",key=f"execute_benchmark_{run['id']}"):
                     bar=st.progress(0)
@@ -1432,7 +2369,7 @@ def render_page(page: str, actor: str | None = None) -> None:
                 st.markdown("**Exact benchmark prompt**");st.write(case["input_text"])
                 if response and response["status"]=="failed":
                     st.error(f"Request failed · {response['error_type']}: {response['error_message']}")
-                    if run["provider_id"] in {"parallel","openai"} and st.button("Retry this failed test case",key=f"retry_{case['id']}"):
+                    if run["provider_id"] in {"parallel","openai","ollama"} and st.button("Retry this failed test case",key=f"retry_{case['id']}"):
                         try:benchmarking.retry_failed_case(case["id"]);st.success("Retry recorded as a new attempt.");st.rerun()
                         except ValueError as exc:st.error(str(exc))
                 elif response:
@@ -1690,6 +2627,27 @@ def render_page(page: str, actor: str | None = None) -> None:
             dashboard_ui.dashboard_trend_chart(qc["flag_trends_30d"], 'Quality-control flags recorded by day and workflow status', series_field="status", value_field="count", min_points=1, empty_message="No quality flags recorded in the last 30 days.")
         dashboard_ui.section_header("Observed error categories", icon=":material/troubleshoot:")
         dashboard_ui.data_table([{"category": k, "events": v} for k, v in summary["errors"]["by_category"].items()], alt='Observed error events grouped by category', column_config={"events": st.column_config.NumberColumn("Events", format="%,d")}, empty_message='No error events recorded yet.')
+        with st.expander("AI-Assisted Feedback — Requires Human Verification (Training Operations summary)", expanded=False):
+            st.caption("Generates an executive digest strictly over real non-demo human training operations metrics.")
+            ol_ops = _ollama_status_for_ui()
+            p_id, m_id, n_ctx, ext_ctx, n_pred = _render_ai_provider_controls("ops_sum", ol_ops)
+            if st.button("Summarize real Training Operations with AI", key="gen_ops_ai_btn"):
+                try:
+                    res = ai_assist.summarize_training_operations(
+                        actor,
+                        provider_id=p_id,
+                        model=m_id,
+                        num_ctx=n_ctx,
+                        allow_extended_context=ext_ctx,
+                        num_predict=n_pred,
+                    )
+                    st.success(f"Saved Training Operations summary #{res['id']}.")
+                    st.rerun()
+                except (ProviderFailure, ValueError) as exc:
+                    st.error(str(exc))
+            ops_fbs = ai_assist.list_suggestions(target_type="training_operations", include_failed=False)
+            if ops_fbs:
+                _render_ai_feedback_card(ops_fbs[0], actor, "ops_fb")
     elif page=="Evaluator Performance":
         dashboard_ui.page_header("Evaluator Performance & Coaching", "Profiles are evaluator name labels for attribution, not user accounts. Metrics use saved activity and traceable reference decisions.", icon=":material/badge:")
         people=training_ops.discover_evaluators()
@@ -1783,15 +2741,59 @@ def render_page(page: str, actor: str | None = None) -> None:
                     except ValueError as exc: st.error(str(exc))
         else: st.success("Review queue is clear. Run checks to refresh deterministic flags.")
     elif page=="Calibration Workbench":
-        dashboard_ui.page_header("Blinded Calibration Workbench", "The active response form omits reference labels and supporting evidence. Feedback appears after complete submission.", icon=":material/tune:")
-        available=rows("SELECT v.id,v.version_number,v.status,d.name FROM golden_dataset_versions v JOIN golden_datasets d ON d.id=v.dataset_id WHERE v.status IN ('approved','approved_demo') ORDER BY d.name,v.version_number DESC")
+        dashboard_ui.page_header("Blinded Calibration Workbench", "Approved production reference sets and synthetic demo exercises are tracked separately. Reference labels remain hidden until submission.", icon=":material/tune:")
+        prod_hist = [x for x in calibration.history(include_demo=False) if x["status"] in {"submitted", "reviewed"}]
+        demo_hist = [x for x in calibration.history(include_demo=True) if x["version_status"] == "approved_demo" and x["status"] in {"submitted", "reviewed"}]
+        prod_accs = [x["score"]["accuracy"] for x in prod_hist if (x.get("score") or {}).get("accuracy") is not None]
+        dashboard_ui.kpi_grid(
+            [
+                {"label": "Production attempts", "value": len(prod_hist), "format": "%,d", "icon": ":material/verified:"},
+                {"label": "Production mean accuracy", "value": f"{(sum(prod_accs)/len(prod_accs)):.1%}" if prod_accs else "Unavailable", "icon": ":material/percent:"},
+                {"label": "Demo-only attempts", "value": len(demo_hist), "format": "%,d", "icon": ":material/science:"},
+            ],
+            columns=3,
+            min_column_width=180,
+        )
+        available=rows("SELECT v.id,v.version_number,v.status,v.calibration_pass_threshold,v.calibration_kappa_threshold,d.name FROM golden_dataset_versions v JOIN golden_datasets d ON d.id=v.dataset_id WHERE v.status IN ('approved','approved_demo') ORDER BY d.name,v.version_number DESC")
         if available:
-            chosen=st.selectbox("Approved version",available,format_func=lambda v:f"{v['name']} · v{v['version_number']} · {v['status']}")
+            chosen=st.selectbox("Approved version",available,format_func=lambda v:f"{v['name']} · v{v['version_number']} · {'DEMO' if v['status']=='approved_demo' else 'Production'}",key="cal_version_select")
             who=st.text_input("Evaluator label",actor,key="calibration_evaluator")
+            with st.expander("Configure calibration pass thresholds (deterministic)", expanded=False):
+                tc1, tc2 = st.columns(2, gap="small")
+                acc_thr = tc1.number_input("Minimum accuracy (0–1, 0 = unset)", min_value=0.0, max_value=1.0, value=float(chosen.get("calibration_pass_threshold") or 0.0), step=0.05, key=f"cal_thr_acc_{chosen['id']}")
+                kap_thr = tc2.number_input("Minimum Cohen's kappa (0–1, 0 = unset)", min_value=0.0, max_value=1.0, value=float(chosen.get("calibration_kappa_threshold") or 0.0), step=0.05, key=f"cal_thr_kap_{chosen['id']}")
+                if st.button("Save version thresholds", key=f"save_cal_thr_{chosen['id']}"):
+                    try:
+                        calibration.configure_pass_thresholds(
+                            chosen["id"],
+                            actor,
+                            accuracy_threshold=(acc_thr if acc_thr > 0 else None),
+                            kappa_threshold=(kap_thr if kap_thr > 0 else None),
+                        )
+                        st.success("Pass thresholds saved on dataset version."); st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
             if st.button("Start calibration",key="start_calibration"):
                 try: aid=calibration.start_attempt(who,chosen["id"]); st.session_state["active_calibration_attempt"]=aid; st.rerun()
                 except ValueError as exc: st.error(str(exc))
+        else:
+            st.info("No approved Golden Dataset versions are ready for calibration yet. Approve a Golden Dataset version first.")
+
+        all_hist = calibration.history()
         aid=st.session_state.get("active_calibration_attempt")
+        if aid is None and all_hist:
+            aid = int(all_hist[0]["id"])
+        if all_hist and (not aid or all(int(x["id"]) != aid for x in all_hist)):
+            aid = int(all_hist[0]["id"])
+        if len(all_hist) > 1 and (not calibration.attempt(aid) or calibration.attempt(aid)["status"] != "in_progress"):
+            aid = st.selectbox(
+                "Inspect calibration attempt",
+                [int(x["id"]) for x in all_hist],
+                index=next((i for i, x in enumerate(all_hist) if int(x["id"]) == aid), 0),
+                format_func=lambda cid: next(f"#{c['id']} · {c['display_name']} · {c['dataset_name']} v{c['version_number']} · #{c['attempt_number']} ({c['status']})" for c in all_hist if int(c["id"]) == cid),
+                key="cal_inspect_select",
+            )
+
         if aid:
             current=calibration.attempt(aid)
             if current and current["status"]=="in_progress":
@@ -1806,13 +2808,85 @@ def render_page(page: str, actor: str | None = None) -> None:
                         try: st.json(calibration.submit(aid,answers)); st.rerun()
                         except ValueError as exc: st.error(str(exc))
             elif current:
-                report=calibration.report(aid,reveal=True); demo=report["version_status"]=="approved_demo"
-                st.warning("Demo-only calibration: not production evaluator accuracy." if demo else "Production approved reference version.")
-                dashboard_ui.kpi_grid([{"label": "Calibration accuracy", "value": f"{report['score']['accuracy']:.1%}" if report["score"].get("accuracy") is not None else "Not available", "delta": f"{report['score'].get('correct_count')}/{report['score'].get('total_count')} decisions", "delta_color": "off", "icon": ":material/tune:"}], columns=1, min_column_width=200)
+                report=calibration.report(aid,reveal=True); demo=report["version_status"]=="approved_demo"; sc=report.get("score") or {}; thr=sc.get("thresholds") or {}
+                st.warning("Demo-only calibration: excluded from production evaluator accuracy." if demo else "Production approved reference version.")
+                dashboard_ui.kpi_grid(
+                    [
+                        {"label": "Calibration accuracy", "value": f"{sc['accuracy']:.1%}" if sc.get("accuracy") is not None else "Not available", "delta": f"{sc.get('correct_count')}/{sc.get('total_count')} decisions", "delta_color": "off", "icon": ":material/tune:"},
+                        {"label": "Cohen's kappa", "value": f"{sc['cohen_kappa']:.3f}" if sc.get("cohen_kappa") is not None else "—", "icon": ":material/analytics:"},
+                        {"label": "Macro F1", "value": f"{sc['macro_f1']:.3f}" if sc.get("macro_f1") is not None else "—", "icon": ":material/functions:"},
+                        {"label": "Weighted F1", "value": f"{sc['weighted_f1']:.3f}" if sc.get("weighted_f1") is not None else "—", "icon": ":material/balance:"},
+                        {"label": "Threshold gate", "value": str(thr.get("status_label") or "No threshold configured"), "icon": ":material/verified:"},
+                    ],
+                    columns=5,
+                    min_column_width=155,
+                )
+                for w in sc.get("warnings") or []:
+                    st.info(w)
+                if sc.get("ordinal_applicable"):
+                    st.caption(f"Ordinal ratings detected — Linear Weighted Kappa: `{sc.get('linear_weighted_kappa')}` · Quadratic Weighted Kappa: `{sc.get('quadratic_weighted_kappa')}`")
+                cm_struct = sc.get("confusion_matrix_structured") or {}
+                cm_labels = cm_struct.get("labels") or []
+                if cm_labels:
+                    st.markdown("##### Calibration confusion matrix (Gold \\ Evaluator)")
+                    cm_counts = cm_struct.get("counts") or {}
+                    cm_norm = cm_struct.get("row_normalized") or {}
+                    cm_c1, cm_c2 = st.columns(2, gap="medium")
+                    with cm_c1:
+                        dashboard_ui.data_table([{"Gold \\ Submitted": lbl, **{c: (cm_counts.get(lbl) or {}).get(c, 0) for c in cm_labels}} for lbl in cm_labels], alt="Calibration confusion matrix counts")
+                    with cm_c2:
+                        dashboard_ui.data_table([{"Gold \\ Submitted": lbl, **{c: f"{((cm_norm.get(lbl) or {}).get(c, 0.0)):.1%}" for c in cm_labels}} for lbl in cm_labels], alt="Calibration confusion matrix row percentages")
+                if sc.get("per_reference_label"):
+                    st.markdown("##### Per-class calibration precision, recall & F1")
+                    dashboard_ui.data_table([{"label": k, **v} for k, v in sc["per_reference_label"].items()], alt="Per-class calibration precision, recall, and F1 scores")
                 st.dataframe(pd.DataFrame([{k:x.get(k) for k in ("example_key","answer","reference_label","correct","evidence","reference_explanation","provenance_type")} for x in report["examples"]]),width="stretch",hide_index=True, alt='Calibration answers compared with references and evidence after submission')
                 if st.button("Review feedback",key=f"review_cal_{aid}"): calibration.attempt(aid,show_feedback=True,record_review=True); st.rerun()
-        history=calibration.history()
-        if history: st.markdown("#### Recent calibration attempts"); st.dataframe(pd.DataFrame([{**x,"accuracy":x["score"].get("accuracy")} for x in history]),width="stretch",hide_index=True, alt='Saved evaluation history and status')
+                with st.expander("AI-Assisted Feedback — Requires Human Verification (calibration coaching)", expanded=False):
+                    st.caption("Generates personalized calibration coaching strictly from submitted scores, confusion patterns, and mistakes without altering gold labels or pass thresholds.")
+                    ol_cal = _ollama_status_for_ui()
+                    p_id, m_id, n_ctx, ext_ctx, n_pred = _render_ai_provider_controls(f"cal_{aid}", ol_cal)
+                    if st.button("Generate AI calibration coaching", key=f"gen_cal_ai_{aid}"):
+                        try:
+                            res = ai_assist.generate_calibration_feedback(
+                                aid,
+                                actor,
+                                provider_id=p_id,
+                                model=m_id,
+                                num_ctx=n_ctx,
+                                allow_extended_context=ext_ctx,
+                                num_predict=n_pred,
+                            )
+                            st.success(f"Saved AI calibration coaching #{res['id']}.")
+                            st.rerun()
+                        except (ProviderFailure, ValueError) as exc:
+                            st.error(str(exc))
+                    cal_fbs = ai_assist.list_suggestions(target_type="calibration_attempt", target_id=aid, include_failed=False)
+                    if cal_fbs:
+                        _render_ai_feedback_card(cal_fbs[0], actor, f"cal_fb_{aid}")
+                prog = calibration.longitudinal_progress(report["evaluator_name"], report["version_id"], include_demo=demo)
+                if prog["attempt_count"] >= 1:
+                    st.markdown(f"##### Longitudinal progress · {prog['evaluator']}")
+                    dashboard_ui.data_table(prog["attempts"], alt="Longitudinal calibration progress across attempts")
+                    if prog["attempt_count"] >= 2 and all(x.get("accuracy") is not None for x in prog["attempts"]):
+                        trend_data = [{"attempt": f"#{x['attempt_number']}", "metric": "Accuracy", "value": x["accuracy"]} for x in prog["attempts"]]
+                        dashboard_ui.dashboard_trend_chart(trend_data, "Evaluator calibration accuracy trend across attempts", x_field="attempt", series_field="metric", value_field="value", min_points=2)
+        if available:
+            cohort = calibration.evaluator_cohort_comparison(chosen["id"])
+            if cohort["evaluators"]:
+                st.markdown(f"#### Cohort comparison · {cohort['dataset_name']} v{cohort['version_number']}" + (" (DEMO)" if cohort["demo_only"] else ""))
+                dashboard_ui.data_table(cohort["evaluators"], alt="Evaluator cohort comparison on immutable approved golden dataset version")
+        if all_hist:
+            st.markdown("#### Calibration history")
+            st.dataframe(pd.DataFrame([{**x,"accuracy":x["score"].get("accuracy"),"cohen_kappa":x["score"].get("cohen_kappa"),"macro_f1":x["score"].get("macro_f1")} for x in all_hist]),width="stretch",hide_index=True, alt='Saved evaluation history and status')
+            ce1, ce2 = st.columns(2, gap="small")
+            ce1.download_button("Export calibration attempts CSV", calibration.export_calibration_csv(include_demo=True), "aitel_calibration_attempts.csv", "text/csv", width="stretch")
+            ce2.download_button("Export calibration attempts JSON", calibration.export_calibration_json(include_demo=True), "aitel_calibration_attempts.json", "application/json", width="stretch")
+        else:
+            dashboard_ui.empty_state(
+                "No calibration attempts have been submitted yet.",
+                hint="Select an approved Golden Dataset version above and click 'Start calibration' to begin.",
+                icon=":material/tune:",
+            )
     elif page=="Dataset Versioning":
         dashboard_ui.page_header("Golden Dataset Version History", "Compare immutable versions, create draft updates, and export version snapshots.", icon=":material/history:")
         datasets=golden_datasets.list_datasets()
@@ -1902,9 +2976,11 @@ def render_page(page: str, actor: str | None = None) -> None:
         from aitel import db as _aitel_db
         with _aitel_db.connection() as _c:
             _schema_ver = int(_c.execute("PRAGMA user_version").fetchone()[0])
+        refresh_ol = st.button("Refresh local Ollama status", key="settings_refresh_ollama")
         dashboard_ui.render_settings_page(
             parallel_configured=parallel_key_is_configured(),
             openai_configured=openai_key_is_configured(),
+            ollama_status=_ollama_status_for_ui(force_refresh=refresh_ol),
             db_name=_aitel_db.DB_PATH.name,
             schema_version=_schema_ver,
             app_version=aitel.__version__,

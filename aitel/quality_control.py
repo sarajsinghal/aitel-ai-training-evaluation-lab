@@ -4,7 +4,7 @@ import json
 from collections import defaultdict
 from typing import Any
 from aitel.db import audit_in,connection,rows
-from aitel import quality_studio,automated_evaluation
+from aitel import quality_studio,automated_evaluation,language_studio,taxonomy
 from aitel.training_ops import _ensure
 
 def _valid_json(value:str)->bool:
@@ -28,11 +28,32 @@ def run_checks(actor:str)->dict[str,int]:
         elif complete<ex["expected_annotators"]:flags.append(("quality_example",ex["id"],"pending_review","Fewer distinct completed reviews than requested.","low"))
     anns=rows("""SELECT a.* FROM quality_annotations a WHERE a.status='complete'
         AND a.version=(SELECT MAX(a2.version) FROM quality_annotations a2 WHERE a2.example_id=a.example_id AND lower(trim(a2.annotator))=lower(trim(a.annotator)) AND a2.status='complete')""")
+    guidelines_by_id={int(g["id"]):g for g in rows("SELECT * FROM annotation_guidelines")}
     for a in anns:
         if not a["primary_label"].strip():flags.append(("quality_annotation",a["id"],"invalid_label","Completed annotation has an empty primary label.","high"))
         if not _valid_json(a["labels_json"]):flags.append(("quality_annotation",a["id"],"invalid_label_json","Structured annotation labels are not valid JSON.","high"))
         if not a["evidence"].strip():flags.append(("quality_annotation",a["id"],"missing_evidence","Completed annotation has no evidence text.","medium"))
         if not a["guideline_id"]:flags.append(("quality_annotation",a["id"],"missing_guideline","Annotation was not linked to a saved guideline version.","low"))
+        elif int(a["guideline_id"]) in guidelines_by_id:
+            try:parsed_labels=json.loads(a["labels_json"])
+            except Exception:parsed_labels={}
+            if isinstance(parsed_labels,dict):
+                check=quality_studio.validate_annotation_against_guideline(a["primary_label"],parsed_labels,guidelines_by_id[int(a["guideline_id"])])
+                if not check["label_in_definitions"]:
+                    flags.append(("quality_annotation",a["id"],"guideline_label_mismatch","Primary label is not defined in the linked guideline version.","medium"))
+                if check["schema_errors"]:
+                    flags.append(("quality_annotation",a["id"],"guideline_schema_mismatch","Structured labels do not satisfy the linked guideline JSON Schema.","high"))
+    for lr in language_studio.history():
+        if lr.get("status","complete")!="complete":continue
+        sev=str(lr.get("severity") or "")
+        if sev in {"Major","Critical (meaning change)"} and not (lr.get("corrected_text") or "").strip():
+            flags.append(("language_review",lr["id"],"missing_correction","Major or critical language issue has no human correction supplied.","medium"))
+        min_score=min(lr["scores"].values()) if lr.get("scores") else 5
+        if min_score<=2 and not lr.get("issue_categories") and sev=="None (style difference only)":
+            flags.append(("language_review",lr["id"],"score_issue_contradiction","Low dimension score (<=2) recorded without tagged issue categories or non-none severity.","medium"))
+    dup_lang=rows("SELECT direction,style,lower(trim(source_text)) src,lower(trim(candidate_text)) cand,GROUP_CONCAT(id) ids FROM language_reviews WHERE correction_of IS NULL GROUP BY direction,style,lower(trim(source_text)),lower(trim(candidate_text)) HAVING COUNT(*)>1")
+    for group in dup_lang:
+        for rid in map(int,group["ids"].split(",")):flags.append(("language_review",rid,"duplicate_record","Duplicate Hindi-English source/candidate review pair detected.","low"))
     duplicate_examples=rows("SELECT lower(trim(input_text)) text,task_type,lower(trim(language)) lang,GROUP_CONCAT(id) ids FROM quality_examples WHERE is_demo=0 GROUP BY lower(trim(input_text)),task_type,lower(trim(language)) HAVING COUNT(*)>1")
     for group in duplicate_examples:
         for rid in map(int,group["ids"].split(",")):flags.append(("quality_example",rid,"duplicate_record","Duplicate example text/type/language group detected.","medium"))
@@ -113,7 +134,8 @@ def inspect(flag_id:int)->dict[str,Any]:
 
 def _correction_exists(c,flag)->bool:
     m=flag["source_module"]; rid=flag["source_record_id"]
-    if m=="quality_annotation":return bool(c.execute("SELECT 1 FROM quality_annotations WHERE correction_of=? AND status='complete' LIMIT 1",(rid,)).fetchone())
+    if m=="quality_annotation":return bool(c.execute("SELECT 1 FROM quality_annotations WHERE correction_of=? AND status='complete' LIMIT 1",(rid,)).fetchone() or c.execute("SELECT 1 FROM annotation_qa_reviews WHERE target_type='quality_annotation' AND target_id=? AND decision='approved' LIMIT 1",(rid,)).fetchone())
+    if m=="language_review":return bool(c.execute("SELECT 1 FROM language_reviews WHERE correction_of=? AND status='complete' LIMIT 1",(rid,)).fetchone() or c.execute("SELECT 1 FROM annotation_qa_reviews WHERE target_type='language_review' AND target_id=? AND decision='approved' LIMIT 1",(rid,)).fetchone())
     if m=="quality_example":return bool(c.execute("SELECT 1 FROM quality_adjudications WHERE example_id=? LIMIT 1",(rid,)).fetchone())
     if m=="legacy_task":return bool(c.execute("SELECT 1 FROM tasks WHERE id=? AND status='Complete' AND TRIM(COALESCE(label,''))<>''",(rid,)).fetchone())
     if m=="automated_evaluation":return bool(c.execute("SELECT 1 FROM automated_evaluations WHERE id=? AND status IN ('completed','insufficient_evidence')",(rid,)).fetchone())
@@ -127,7 +149,17 @@ def take_action(flag_id:int,actor:str,action:str,comment:str="",assign_to:str|No
     with connection() as c:
         flag=c.execute("SELECT * FROM quality_flags WHERE id=?",(flag_id,)).fetchone()
         if not flag:raise ValueError("Quality flag not found.")
-        if action=="approve_correction" and not _correction_exists(c,flag):raise ValueError("No completed correction, adjudication, or review outcome is linked to this flagged record yet.")
+        if action=="approve_correction":
+            author=None
+            if flag["source_module"]=="quality_annotation":
+                row=c.execute("SELECT annotator FROM quality_annotations WHERE id=?",(flag["source_record_id"],)).fetchone()
+                author=row["annotator"] if row else None
+            elif flag["source_module"]=="language_review":
+                row=c.execute("SELECT evaluator FROM language_reviews WHERE id=?",(flag["source_record_id"],)).fetchone()
+                author=row["evaluator"] if row else None
+            if author and taxonomy.normalize_identity(actor)==taxonomy.normalize_identity(author):
+                raise ValueError("Self-review is not allowed: reviewer approving a correction must differ from the original author.")
+            if not _correction_exists(c,flag):raise ValueError("No completed correction, adjudication, or review outcome is linked to this flagged record yet.")
         assigned_id=None
         if assign_to:assigned_id=_ensure(c,assign_to)
         c.execute("INSERT INTO quality_control_actions(flag_id,actor,action,comment) VALUES(?,?,?,?)",(flag_id,actor.strip(),action,comment.strip()))

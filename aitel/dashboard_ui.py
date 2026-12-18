@@ -1472,6 +1472,7 @@ def render_settings_page(
     *,
     parallel_configured: bool,
     openai_configured: bool,
+    ollama_status: dict[str, Any] | None = None,
     db_name: str,
     schema_version: int,
     app_version: str,
@@ -1485,10 +1486,10 @@ def render_settings_page(
 
     section_header(
         "Provider Integrations",
-        "AITEL reports only whether an environment variable or Streamlit secret is present—not whether credentials are valid or connected.",
+        "AITEL reports configuration/health per provider independently and never silently falls back between cloud and local runtimes.",
         icon=":material/hub:",
     )
-    pcol, ocol = st.columns(2, gap="small")
+    pcol, ocol, lcol = st.columns(3, gap="small")
     with pcol:
         with st.container(border=True, height="stretch"):
             with st.container(horizontal=True, vertical_alignment="center"):
@@ -1498,7 +1499,7 @@ def render_settings_page(
                         "configured" if parallel_configured else "not configured",
                         label="Configured" if parallel_configured else "Not configured",
                     )
-            st.caption("Used by Parallel AI Playground, Automated Evaluation, and optional `parallel` benchmark runs.")
+            st.caption("Cloud provider used by Parallel AI Playground, Automated Evaluation, and optional `parallel` benchmark runs.")
             st.markdown("Env/secret key: `PARALLEL_API_KEY`")
             st.caption("To test a live connection manually (incurs usage), run `python scripts/test_parallel_connection.py`.")
     with ocol:
@@ -1510,9 +1511,35 @@ def render_settings_page(
                         "configured" if openai_configured else "not configured",
                         label="Configured" if openai_configured else "Not configured",
                     )
-            st.caption("Used optionally in Model Benchmarking → Response Collection when an exact model ID is requested.")
+            st.caption("Cloud provider used optionally in Model Benchmarking → Response Collection when an exact model ID is requested.")
             st.markdown("Env/secret key: `OPENAI_API_KEY`")
             st.caption("API calls only run when explicitly triggered by the user; no automatic retries or background polling occur.")
+    with lcol:
+        ol = ollama_status or {}
+        ol_available = bool(ol.get("available"))
+        ol_installed = bool(ol.get("model_installed"))
+        ol_models = ol.get("models") or []
+        with st.container(border=True, height="stretch"):
+            with st.container(horizontal=True, vertical_alignment="center"):
+                st.markdown("**Ollama (Local Runtime)**")
+                with st.container(horizontal=True, horizontal_alignment="right", width="content"):
+                    status_badge(
+                        "configured" if (ol_available and ol_installed) else ("warning" if ol_available else "not configured"),
+                        label="Available" if (ol_available and ol_installed) else ("Model Missing" if ol_available else "Unavailable"),
+                    )
+            st.caption(f"Local endpoint: `{ol.get('base_url', 'http://localhost:11434')}` · Selected model: `{ol.get('selected_model', 'llama3.2:3b')}`")
+            if ol_available:
+                if ol_models:
+                    installed_desc = ", ".join(
+                        f"{m['name']} ({m.get('parameter_size') or '?'} / {m.get('quantization') or '?'})"
+                        for m in ol_models
+                    )
+                    st.markdown(f"Installed local models: `{installed_desc}`")
+                else:
+                    st.warning("Ollama is running, but no local models were discovered via `/api/tags`.")
+            if ol.get("error_message"):
+                st.error(str(ol["error_message"]))
+            st.caption("Bounded for 8 GB RAM: single active request, 2048 default context (4096 max opt-in), 256 default / 384 max output tokens, no automatic pulls.")
 
     section_header(
         "Appearance & Workspace",

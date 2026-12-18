@@ -11,8 +11,12 @@ logger=logging.getLogger(__name__)
 def _key(secrets:Any=None,environ:Any=None)->str|None:
     env=os.environ if environ is None else environ;value=env.get("OPENAI_API_KEY")
     if value:return str(value).strip() or None
-    if secrets is not None:
-        try:value=secrets.get("OPENAI_API_KEY")
+    sec=secrets
+    if sec is None and environ is None:
+        from aitel.providers.base import active_streamlit_secrets
+        sec=active_streamlit_secrets()
+    if sec is not None:
+        try:value=sec.get("OPENAI_API_KEY")
         except Exception:value=None
     return str(value).strip() or None if value else None
 

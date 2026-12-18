@@ -359,7 +359,7 @@ class Phase5Tests(unittest.TestCase):
 
     def test_additive_schema_integrity_and_sql_allowlist(self):
         with db.connection() as c:
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0],6)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0],11)
             self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0],"ok")
             self.assertEqual(len(c.execute("PRAGMA foreign_key_check").fetchall()),0)
         with self.assertRaises(Exception):db.safe_select("SELECT * FROM benchmark_run_cases")
@@ -373,7 +373,7 @@ class Phase5Tests(unittest.TestCase):
             columns={x["name"] for x in c.execute("PRAGMA table_info(evaluations)")};response_columns={x["name"] for x in c.execute("PRAGMA table_info(benchmark_responses)")}
             self.assertTrue({"evaluation_evidence_json","benchmark_run_case_id","failure_categories_json"}.issubset(columns))
             self.assertIn("response_timestamp",response_columns);self.assertEqual(c.execute("SELECT justification FROM evaluations").fetchone()[0],"saved")
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0],6)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0],11)
 
 
 if __name__=="__main__":unittest.main()

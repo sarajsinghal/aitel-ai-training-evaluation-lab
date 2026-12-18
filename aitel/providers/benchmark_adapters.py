@@ -5,7 +5,8 @@ import json
 from typing import Any
 
 from aitel.providers.base import ProviderFailure, normalize_response
-from aitel.providers import parallel_provider,openai_provider
+from aitel.providers import ollama_provider, openai_provider, parallel_provider
+from aitel.providers.ollama_provider import OllamaBenchmarkProvider
 
 
 class ParallelBenchmarkProvider:
@@ -68,13 +69,18 @@ class MockProvider:
             request_id=f"mock-{len(self.prompts)}", metadata={"test_only": True})
 
 
-def available_benchmark_providers(*, parallel_configured: bool = False,openai_configured:bool=False) -> list[dict[str, str]]:
+def available_benchmark_providers(*, parallel_configured: bool = False, openai_configured: bool = False,
+                                ollama_available: bool = False, ollama_models: list[str] | None = None) -> list[dict[str, str]]:
     providers = []
     if parallel_configured:
         providers.append({"provider_id": "parallel", "provider_name": ParallelBenchmarkProvider.provider_name,
                           "model": "parallel", "description": "Web-grounded research model; not an arbitrary multi-model endpoint."})
     if openai_configured:
         providers.append({"provider_id":"openai","provider_name":OpenAIBenchmarkProvider.provider_name,"model":"Enter exact model identifier","description":"OpenAI Responses API; requires a configured OpenAI key and may incur usage charges."})
+    if ollama_available:
+        first_model = (ollama_models[0] if ollama_models else ollama_provider.DEFAULT_MODEL)
+        providers.append({"provider_id": "ollama", "provider_name": OllamaBenchmarkProvider.provider_name,
+                          "model": first_model, "description": "Optional local Ollama runtime (localhost:11434); incurs zero cloud API charges."})
     providers.append({"provider_id": "manual_import", "provider_name": "Manual import",
                       "model": "Enter model identifier", "description": "Paste a response generated elsewhere; source is labeled as manual."})
     return providers

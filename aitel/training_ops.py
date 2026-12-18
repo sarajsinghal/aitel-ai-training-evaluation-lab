@@ -3,9 +3,11 @@
 Evaluator identifiers are self-reported record labels, never authenticated users.
 """
 from __future__ import annotations
-import json
+import csv,io,json
 from collections import defaultdict
 from typing import Any
+from aitel import taxonomy
+from aitel.csv_safety import safe_csv_rows
 from aitel.db import audit_in,connection,rows
 
 TARGETS={
@@ -85,8 +87,20 @@ def assignments(evaluator_id:int|None=None)->list[dict[str,Any]]:
     return rows(q+" ORDER BY a.id DESC",args)
 
 def _identities()->set[str]:
-    queries=["SELECT annotator AS n FROM tasks","SELECT evaluator AS n FROM evaluations","SELECT annotator AS n FROM quality_annotations","SELECT adjudicator AS n FROM quality_adjudications","SELECT evaluator AS n FROM language_reviews","SELECT evaluator AS n FROM support_evaluations","SELECT reviewer AS n FROM preferences","SELECT evaluator AS n FROM video_evaluations","SELECT annotator AS n FROM video_events","SELECT annotator AS n FROM physical_error_records","SELECT reviewer AS n FROM video_review_records"]
-    return {str(x["n"]).strip() for q in queries for x in rows(q) if x.get("n") and str(x["n"]).strip()}
+    queries=[
+        "SELECT annotator AS n FROM tasks",
+        "SELECT evaluator AS n FROM evaluations",
+        "SELECT annotator AS n FROM quality_annotations WHERE source_origin='human'",
+        "SELECT adjudicator AS n FROM quality_adjudications",
+        "SELECT evaluator AS n FROM language_reviews WHERE source_origin='human'",
+        "SELECT evaluator AS n FROM support_evaluations",
+        "SELECT reviewer AS n FROM preferences",
+        "SELECT evaluator AS n FROM video_evaluations",
+        "SELECT annotator AS n FROM video_events",
+        "SELECT annotator AS n FROM physical_error_records",
+        "SELECT reviewer AS n FROM video_review_records",
+    ]
+    return {" ".join(str(x["n"]).strip().split()) for q in queries for x in rows(q) if x.get("n") and str(x["n"]).strip()}
 
 def discover_evaluators()->list[dict[str,Any]]:
     """Register existing reviewer labels for aggregate reporting; this is not account creation."""
@@ -100,12 +114,32 @@ def performance_report(evaluator_id:int)->dict[str,Any]:
     if not evaluator: raise ValueError("Evaluator label not found.")
     key=evaluator["evaluator_key"]
     assigned=assignments(evaluator_id); done=sum(x["status"]=="completed" for x in assigned); pending=sum(x["status"] in {"pending","in_progress"} for x in assigned)
+    def _matches(val:str|None)->bool:
+        return bool(val and taxonomy.normalize_identity(val)==key)
+
+    real_ann_rows=[
+        r for r in rows(
+            """SELECT a.* FROM quality_annotations a
+               JOIN quality_examples x ON x.id=a.example_id
+               WHERE x.is_demo=0 AND a.source_origin='human' AND a.status='complete'
+               ORDER BY a.example_id,a.version DESC,a.id DESC"""
+        )
+        if _matches(r.get("annotator"))
+    ]
+    real_lang_rows=[
+        r for r in rows(
+            """SELECT l.id,l.evaluator FROM language_reviews l
+               LEFT JOIN annotation_datasets d ON d.id=l.dataset_id
+               LEFT JOIN quality_examples x ON x.id=l.example_id
+               WHERE COALESCE(d.is_demo,0)=0 AND COALESCE(x.is_demo,0)=0
+                 AND l.source_origin='human' AND l.status='complete'"""
+        )
+        if _matches(r.get("evaluator"))
+    ]
     activity={}
     count_queries={
         "legacy annotation tasks":"SELECT COUNT(*) n FROM tasks WHERE lower(trim(annotator))=?",
-        "quality annotation versions":"SELECT COUNT(*) n FROM quality_annotations WHERE lower(trim(annotator))=?",
         "human response evaluations":"SELECT COUNT(*) n FROM evaluations WHERE lower(trim(evaluator))=?",
-        "Hindi-English reviews":"SELECT COUNT(*) n FROM language_reviews WHERE lower(trim(evaluator))=?",
         "support evaluations":"SELECT COUNT(*) n FROM support_evaluations WHERE lower(trim(evaluator))=?",
         "preferences":"SELECT COUNT(*) n FROM preferences WHERE lower(trim(reviewer))=?",
         "video evaluations":"SELECT COUNT(*) n FROM video_evaluations WHERE lower(trim(evaluator))=?",
@@ -114,42 +148,76 @@ def performance_report(evaluator_id:int)->dict[str,Any]:
         "video reviews":"SELECT COUNT(*) n FROM video_review_records WHERE lower(trim(reviewer))=?",
     }
     for label,q in count_queries.items():activity[label]=rows(q,(key,))[0]["n"]
+    activity["quality annotation versions"]=len(real_ann_rows)
+    activity["Hindi-English reviews"]=len(real_lang_rows)
     total_activity=sum(activity.values())
-    corrections=rows("SELECT COUNT(*) n FROM quality_annotations WHERE lower(trim(annotator))=? AND correction_of IS NOT NULL",(key,))[0]["n"]
+    corrections=sum(1 for r in real_ann_rows if r.get("correction_of") is not None)
     requested=rows("SELECT COUNT(*) n FROM quality_flags WHERE assigned_to=? AND status='correction_requested'",(evaluator_id,))[0]["n"]
     feedback_requests=rows("SELECT COUNT(*) n FROM evaluator_feedback WHERE evaluator_id=? AND feedback_type='correction_request'",(evaluator_id,))[0]["n"]
-    # Accuracy uses only approved, non-demo reference datasets and real adjudicated labels.
+    # Accuracy uses only approved, non-demo reference datasets and final non-rejected/non-escalated adjudications.
     cal=rows("""SELECT ca.score_json FROM calibration_attempts ca JOIN golden_dataset_versions v ON v.id=ca.version_id
         WHERE ca.evaluator_id=? AND ca.status IN ('submitted','reviewed') AND v.status='approved'""",(evaluator_id,))
     correct=sum(int(json.loads(x["score_json"]).get("correct_count",0)) for x in cal)
     total=sum(int(json.loads(x["score_json"]).get("total_count",0)) for x in cal)
-    reviewed=rows("""SELECT a.primary_label,d.final_label FROM quality_annotations a JOIN quality_examples x ON x.id=a.example_id
-        JOIN quality_adjudications d ON d.example_id=x.id AND d.id=(SELECT MAX(d2.id) FROM quality_adjudications d2 WHERE d2.example_id=x.id)
-        WHERE lower(trim(a.annotator))=? AND lower(trim(d.adjudicator))<>lower(trim(a.annotator)) AND x.is_demo=0 AND a.status='complete'
-        AND a.version=(SELECT MAX(a2.version) FROM quality_annotations a2 WHERE a2.example_id=a.example_id AND lower(trim(a2.annotator))=lower(trim(a.annotator)) AND a2.status='complete')""",(key,))
-    correct+=sum(x["primary_label"].strip().casefold()==x["final_label"].strip().casefold() for x in reviewed); total+=len(reviewed)
+    adj_candidates=rows(
+        """SELECT a.example_id,a.annotator,a.primary_label,a.version,a.id,
+                  d.final_label,d.adjudicator,d.adjudication_status,d.outcome
+           FROM quality_annotations a
+           JOIN quality_examples x ON x.id=a.example_id
+           JOIN quality_adjudications d ON d.example_id=x.id
+             AND d.id=(SELECT MAX(d2.id) FROM quality_adjudications d2 WHERE d2.example_id=x.id)
+           WHERE x.is_demo=0 AND a.status='complete' AND a.source_origin='human'
+             AND d.adjudication_status='final'
+             AND d.outcome IN ('accepted_a','accepted_b','new_adjudicated_annotation')
+           ORDER BY a.example_id,a.version DESC,a.id DESC"""
+    )
+    latest_for_adj:dict[tuple[int,str],dict[str,Any]]={}
+    for r in adj_candidates:
+        latest_for_adj.setdefault((int(r["example_id"]),taxonomy.normalize_identity(r["annotator"])),r)
+    reviewed=[
+        r for (_,ann_key),r in latest_for_adj.items()
+        if ann_key==key and taxonomy.normalize_identity(r["adjudicator"])!=key
+    ]
+    correct+=sum(taxonomy.normalize_identity(x["primary_label"])==taxonomy.normalize_identity(x["final_label"]) for x in reviewed)
+    total+=len(reviewed)
     accuracy=correct/total if total else None
-    # Pair agreement for this evaluator against one distinct peer on the same real example.
-    latest=rows("""SELECT a.example_id,a.annotator,a.primary_label FROM quality_annotations a JOIN quality_examples x ON x.id=a.example_id
-        WHERE x.is_demo=0 AND a.status='complete' AND a.version=(SELECT MAX(a2.version) FROM quality_annotations a2 WHERE a2.example_id=a.example_id AND lower(trim(a2.annotator))=lower(trim(a.annotator)) AND a2.status='complete')""")
+    # Pair agreement requires real, complete human annotations on the same example and matched guideline_id.
+    latest_rows=rows(
+        """SELECT a.example_id,a.annotator,a.primary_label,a.guideline_id,a.version,a.id
+           FROM quality_annotations a
+           JOIN quality_examples x ON x.id=a.example_id
+           WHERE x.is_demo=0 AND a.status='complete' AND a.source_origin='human'
+           ORDER BY a.example_id,a.version DESC,a.id DESC"""
+    )
+    dedup_latest:dict[tuple[int,str],dict[str,Any]]={}
+    for x in latest_rows:
+        dedup_latest.setdefault((int(x["example_id"]),taxonomy.normalize_identity(x["annotator"])),x)
     byex=defaultdict(list)
-    for x in latest:byex[x["example_id"]].append(x)
+    for x in dedup_latest.values():byex[x["example_id"]].append(x)
     pair=[]
     for values in byex.values():
-        mine=[x for x in values if x["annotator"].strip().casefold()==key]
-        peers=[x for x in values if x["annotator"].strip().casefold()!=key]
-        if len(values)==2 and len(mine)==1 and len(peers)==1:pair.append(mine[0]["primary_label"].strip().casefold()==peers[0]["primary_label"].strip().casefold())
-    # Intra-reviewer consistency across saved correction versions is descriptive only.
-    revisions=rows("SELECT example_id,version,primary_label FROM quality_annotations WHERE lower(trim(annotator))=? AND status='complete' ORDER BY example_id,version",(key,)); groups=defaultdict(list)
+        mine=[x for x in values if taxonomy.normalize_identity(x["annotator"])==key]
+        peers=[x for x in values if taxonomy.normalize_identity(x["annotator"])!=key]
+        if (len(values)==2 and len(mine)==1 and len(peers)==1
+                and mine[0]["guideline_id"] is not None
+                and mine[0]["guideline_id"]==peers[0]["guideline_id"]):
+            pair.append(taxonomy.normalize_identity(mine[0]["primary_label"])==taxonomy.normalize_identity(peers[0]["primary_label"]))
+    # Intra-reviewer consistency across saved human real correction versions is descriptive only.
+    revisions=sorted(real_ann_rows,key=lambda r:(int(r["example_id"]),int(r["version"]),int(r["id"])))
+    groups=defaultdict(list)
     for x in revisions:groups[x["example_id"]].append(x)
-    transitions=[xs[i]["primary_label"].strip().casefold()==xs[i+1]["primary_label"].strip().casefold() for xs in groups.values() for i in range(len(xs)-1)]
-    adjudications=rows("SELECT id,final_label FROM quality_adjudications WHERE lower(trim(adjudicator))=?",(key,))
+    transitions=[taxonomy.normalize_identity(xs[i]["primary_label"])==taxonomy.normalize_identity(xs[i+1]["primary_label"]) for xs in groups.values() for i in range(len(xs)-1)]
+    adjudications=[r for r in rows("SELECT id,adjudicator,final_label FROM quality_adjudications") if _matches(r.get("adjudicator"))]
     outcomes=defaultdict(int)
     for d in adjudications:
-        labels=rows("SELECT primary_label FROM quality_annotations WHERE id IN (SELECT annotation_a_id FROM quality_adjudications WHERE id=? UNION SELECT annotation_b_id FROM quality_adjudications WHERE id=?)",(d["id"],d["id"]))
-        matches=sum(x["primary_label"].strip().casefold()==d["final_label"].strip().casefold() for x in labels)
+        labels=rows("SELECT primary_label FROM quality_annotations WHERE source_origin='human' AND id IN (SELECT annotation_a_id FROM quality_adjudications WHERE id=? UNION SELECT annotation_b_id FROM quality_adjudications WHERE id=?)",(d["id"],d["id"]))
+        matches=sum(taxonomy.normalize_identity(x["primary_label"])==taxonomy.normalize_identity(d["final_label"]) for x in labels)
         outcomes["matched_both" if matches==2 else "matched_one" if matches==1 else "new_label"]+=1
     feedback=feedback_history(evaluator_id)
+    qa_by_status:dict[str,int]=defaultdict(int)
+    for r in real_ann_rows: qa_by_status[r["qa_status"]]+=1
+    qa_by_status=dict(qa_by_status)
+    qa_reviews_done=sum(1 for r in rows("SELECT qa_reviewer FROM annotation_qa_reviews") if _matches(r.get("qa_reviewer")))
     warnings=[]
     if total<10:warnings.append("Fewer than 10 verified reference decisions; accuracy is unavailable or descriptive only.")
     if pair and len(pair)<10:warnings.append("Fewer than 10 peer-paired examples; agreement is descriptive only.")
@@ -158,7 +226,8 @@ def performance_report(evaluator_id:int)->dict[str,Any]:
         "quality":{"reference_correct":correct,"reference_total":total,"reference_accuracy":accuracy,"peer_agreement_n":len(pair),"peer_agreement":sum(pair)/len(pair) if pair else None,
         "correction_versions":corrections,"correction_requests_received":requested,"correction_request_feedback":feedback_requests,"correction_rate":corrections/activity["quality annotation versions"] if activity["quality annotation versions"] else None,
         "review_consistency_n":len(transitions),"review_consistency":sum(transitions)/len(transitions) if transitions else None,
-        "adjudications_performed":len(adjudications),"adjudication_outcomes":dict(outcomes)},"warnings":warnings,"quality_feedback":feedback,"assignments":assigned}
+        "adjudications_performed":len(adjudications),"adjudication_outcomes":dict(outcomes),
+        "qa_status_counts":qa_by_status,"qa_reviews_performed":qa_reviews_done},"warnings":warnings,"quality_feedback":feedback,"assignments":assigned}
 
 def performance_summary()->list[dict[str,Any]]:
     result=[]
@@ -168,3 +237,13 @@ def performance_summary()->list[dict[str,Any]]:
             "assigned":report["productivity"]["assigned"],"completed_assignments":report["productivity"]["completed_assignments"],"pending_assignments":report["productivity"]["pending_assignments"],
             "reference_accuracy":report["quality"]["reference_accuracy"],"reference_n":report["quality"]["reference_total"],"peer_agreement":report["quality"]["peer_agreement"],"peer_n":report["quality"]["peer_agreement_n"],"correction_rate":report["quality"]["correction_rate"],"adjudications":report["quality"]["adjudications_performed"]})
     return result
+
+def export_performance_csv()->str:
+    items=performance_summary()
+    out=io.StringIO()
+    fields=["evaluator","identity_type","activity_records","assigned","completed_assignments","pending_assignments","reference_accuracy","reference_n","peer_agreement","peer_n","correction_rate","adjudications"]
+    w=csv.DictWriter(out,fieldnames=fields);w.writeheader();w.writerows(safe_csv_rows(items))
+    return out.getvalue()
+
+def export_performance_json()->str:
+    return json.dumps({"self_reported_identity_notice":"Evaluator identifiers are self-reported workspace labels, not authenticated accounts.","evaluators":performance_summary()},ensure_ascii=False,indent=2)
