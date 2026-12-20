@@ -62,4 +62,6 @@ No credential or private key pattern was detected in the source scan. AITEL has 
 
 ## GitHub and Streamlit
 
-The GitHub and live deployment sections must be completed from the actual commit and deployment tools used at publication time.
+GitHub publication completed. Repository: `sarajsinghal/aitel-ai-training-evaluation-lab`; branch: `main`; commit: `136201ebaae50c6963e8392c8ea49f94da2e9b82`.
+
+Local Streamlit startup passed with a disposable database and the health endpoint returned `ok`. The live Streamlit URL could not be verified through the available HTTP check because it redirects to Streamlit authentication. The deployment therefore remains pending live evidence until the authenticated application session is available.
