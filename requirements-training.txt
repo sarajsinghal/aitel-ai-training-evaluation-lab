@@ -1,0 +1,9 @@
+# Optional and intentionally separate from the lightweight application requirements.
+# Install only in an isolated environment after verifying local hardware and model compatibility.
+torch>=2.6,<3
+transformers>=4.49,<5
+trl>=0.15,<1
+datasets>=3,<5
+accelerate>=1.4,<2
+# Optional: required only when invoking train_dpo.py with --use-lora.
+peft>=0.14,<1

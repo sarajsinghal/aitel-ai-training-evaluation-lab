@@ -29,6 +29,13 @@ NAV_ITEMS = [
     {"route": 'Automated Evaluation', "label": 'Automated Evaluation', "section": 'AI Evaluation', "slug": 'automated_evaluation', "icon": ':material/smart_toy:'},
     {"route": 'Evaluation Dashboard', "label": 'Evaluation Dashboard', "section": 'AI Evaluation', "slug": 'evaluation_dashboard', "icon": ':material/insights:'},
     {"route": 'Preference Lab', "label": 'Preference Lab', "section": 'AI Evaluation', "slug": 'preference_lab', "icon": ':material/compare:'},
+    {"route": 'Judge Validation', "label": 'Judge Validation', "section": 'Judge Reliability', "slug": 'judge_validation', "icon": ':material/verified_user:'},
+    {"route": 'Bias Testing', "label": 'Bias Testing', "section": 'Judge Reliability', "slug": 'bias_testing', "icon": ':material/swap_horiz:'},
+    {"route": 'Statistical Analysis', "label": 'Statistical Analysis', "section": 'Judge Reliability', "slug": 'statistical_analysis', "icon": ':material/query_stats:'},
+    {"route": 'Preference Dataset Management', "label": 'Preference Dataset Management', "section": 'Preference & Alignment', "slug": 'preference_dataset_management', "icon": ':material/playlist_add:'},
+    {"route": 'Preference Analysis', "label": 'Preference Analysis', "section": 'Preference & Alignment', "slug": 'preference_analysis', "icon": ':material/leaderboard:'},
+    {"route": 'Reward Model Evaluation', "label": 'Reward Model Evaluation', "section": 'Preference & Alignment', "slug": 'reward_model_evaluation', "icon": ':material/score:'},
+    {"route": 'DPO Training', "label": 'DPO Training', "section": 'Preference & Alignment', "slug": 'dpo_training', "icon": ':material/model_training:'},
     {"route": 'Parallel AI Playground', "label": 'Parallel AI Playground', "section": 'AI Evaluation', "slug": 'parallel_ai_playground', "icon": ':material/travel_explore:'},
     {"route": 'Annotation Studio', "label": 'Annotation Studio', "section": 'Data & Quality', "slug": 'annotation_studio', "icon": ':material/assignment:'},
     {"route": 'Annotation Quality Studio', "label": 'Annotation Quality Studio', "section": 'Data & Quality', "slug": 'annotation_quality_studio', "icon": ':material/fact_check:'},
@@ -46,6 +53,8 @@ NAV_ITEMS = [
     {"route": 'Benchmark Datasets', "label": 'Benchmark Datasets', "section": 'Model Benchmarking', "slug": 'benchmark_datasets', "icon": ':material/inventory_2:'},
     {"route": 'Response Collection', "label": 'Response Collection', "section": 'Model Benchmarking', "slug": 'response_collection', "icon": ':material/download:'},
     {"route": 'Model Comparison', "label": 'Model Comparison', "section": 'Model Benchmarking', "slug": 'model_comparison', "icon": ':material/bar_chart:'},
+    {"route": 'Benchmark Design', "label": 'Benchmark Design', "section": 'Model Benchmarking', "slug": 'benchmark_design', "icon": ':material/design_services:'},
+    {"route": 'Experiment Tracking', "label": 'Experiment Tracking', "section": 'Model Benchmarking', "slug": 'experiment_tracking', "icon": ':material/track_changes:'},
     {"route": 'Prompt Benchmarking', "label": 'Prompt Benchmarking', "section": 'Model Benchmarking', "slug": 'prompt_benchmarking', "icon": ':material/description:'},
     {"route": 'Regression Testing', "label": 'Regression Testing', "section": 'Model Benchmarking', "slug": 'regression_testing', "icon": ':material/compare_arrows:'},
     {"route": 'RAG Evaluation', "label": 'RAG Evaluation', "section": 'Model Benchmarking', "slug": 'rag_evaluation', "icon": ':material/troubleshoot:'},
@@ -58,6 +67,7 @@ NAV_ITEMS = [
     {"route": 'Error Analysis', "label": 'Error Analysis', "section": 'Operations', "slug": 'error_analysis', "icon": ':material/troubleshoot:'},
     {"route": 'Training Reports', "label": 'Training Reports', "section": 'Operations', "slug": 'training_reports', "icon": ':material/school:'},
     {"route": 'Operations & Audit', "label": 'Operations & Audit', "section": 'Operations', "slug": 'operations_audit', "icon": ':material/receipt_long:'},
+    {"route": 'Governance & Audit', "label": 'Governance & Audit', "section": 'Operations', "slug": 'governance_audit', "icon": ':material/policy:'},
     {"route": 'Settings & Providers', "label": 'Settings & Providers', "section": 'System', "slug": 'settings_providers', "icon": ':material/settings:'},
 ]
 
@@ -162,6 +172,15 @@ def current_actor() -> str:
 def render_page(page: str, actor: str | None = None) -> None:
     actor = (actor if actor is not None else current_actor()).strip() or "demo-annotator"
     st.session_state["active_subpage"] = page
+    advanced_pages = {
+        "Judge Validation", "Bias Testing", "Statistical Analysis", "Preference Dataset Management",
+        "Preference Analysis", "Reward Model Evaluation", "DPO Training", "Experiment Tracking",
+        "Benchmark Design", "Governance & Audit",
+    }
+    if page in advanced_pages:
+        from aitel import advanced_workspaces
+        advanced_workspaces.render_page(page, actor)
+        return
     if page=="VIDEO INTELLIGENCE LAB":
         dashboard_ui.page_header(
             "Video Intelligence & Physical Plausibility Lab",
@@ -2408,8 +2427,9 @@ def render_page(page: str, actor: str | None = None) -> None:
                 comparison=benchmarking.compare_runs([x["id"] for x in selected],method)
                 same_dataset = comparison.get("comparable_dataset", False)
                 same_prompt = len({x["prompt_version_id"] for x in selected}) == 1
-                badge_text = "Comparable dataset & prompt" if (same_dataset and same_prompt) else ("Same dataset · different prompts" if same_dataset else "Different datasets — descriptive only")
-                dashboard_ui.status_badge("pass" if (same_dataset and same_prompt) else "inconclusive", label=badge_text)
+                same_configuration = comparison.get("comparable_configuration", False)
+                badge_text = "Matched comparison configuration" if same_configuration else "Incompatible configurations — descriptive only"
+                dashboard_ui.status_badge("pass" if same_configuration else "inconclusive", label=badge_text)
                 dashboard_ui.kpi_grid(
                     [
                         {"label": "Runs selected", "value": len(selected), "format": "%,d", "icon": ":material/compare:"},
@@ -2432,6 +2452,31 @@ def render_page(page: str, actor: str | None = None) -> None:
                     pivoted=pd.DataFrame(table).pivot(index="criterion",columns="model",values="mean").reset_index()
                     dashboard_ui.dashboard_grouped_bar_chart(pivoted, "criterion", "Mean paired evaluation scores by criterion and selected model", value_max=5 if method!="rule_based" else 1)
                 if comparison["category_summary"]:st.markdown("#### Category-wise results");st.json(comparison["category_summary"])
+                if comparison.get("rankings"):
+                    dashboard_ui.section_header("Descriptive model ranking by criterion", icon=":material/leaderboard:")
+                    ranking_rows=[]
+                    for criterion,items in comparison["rankings"].items():
+                        for rank,item in enumerate(items,1):
+                            ranking_rows.append({"criterion":benchmarking.DIMENSION_LABELS.get(criterion,criterion),
+                                "rank":rank,"model":item["model"],"run_id":item["run_id"],
+                                "mean":item["mean"],"n":item["n"]})
+                    dashboard_ui.data_table(ranking_rows,alt="Descriptive model rankings by evaluation criterion")
+                if comparison.get("statistical_tests",{}).get("comparisons"):
+                    dashboard_ui.section_header("Paired significance and effect-size results", icon=":material/query_stats:")
+                    test_rows=[]
+                    for item in comparison["statistical_tests"]["comparisons"].values():
+                        interval=item.get("confidence_interval") or {}
+                        test_rows.append({"baseline_run":item["baseline_run_id"],
+                            "candidate_run":item["candidate_run_id"],
+                            "criterion":benchmarking.DIMENSION_LABELS.get(item["criterion"],item["criterion"]),
+                            "n":item["n"],"mean_change":item["mean_difference"],
+                            "ci_lower":interval.get("lower"),"ci_upper":interval.get("upper"),
+                            "p_value":item.get("p_value"),"p_holm":item.get("p_value_holm"),
+                            "cohen_dz":item.get("cohen_dz"),"status":item["status"]})
+                    dashboard_ui.data_table(test_rows,alt="Paired model comparisons with bootstrap confidence intervals and Holm-adjusted significance")
+                    st.caption(comparison["statistical_tests"]["warning"])
+                elif not comparison.get("comparable_configuration"):
+                    st.info(comparison.get("statistical_tests",{}).get("warning","Inferential comparison is disabled for incompatible runs."))
                 dashboard_ui.section_header("Case-level response score coverage", icon=":material/table_chart:")
                 dashboard_ui.data_table([{ "test_id":x["test_id"],"category":x["category"],"scores_by_run":json.dumps(x["scores_by_run"])} for x in comparison["test_cases"]], alt='Case-level score coverage for the selected benchmark runs')
         else:dashboard_ui.empty_state("Create at least two benchmark runs before comparing them.", icon=":material/bar_chart:")

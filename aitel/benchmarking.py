@@ -11,6 +11,8 @@ from aitel.db import audit_in, connection, rows
 from aitel.csv_safety import safe_csv_row
 from aitel.providers.benchmark_adapters import ManualImportAdapter, OllamaBenchmarkProvider, OpenAIBenchmarkProvider, ParallelBenchmarkProvider
 from aitel.providers.base import ProviderFailure
+from aitel import security_metadata
+from aitel.statistical_tests import compare_metric_family, paired_comparison
 
 # Hardware guardrail for 8 GB RAM host when running sequential local Ollama benchmark suites.
 MAX_OLLAMA_BENCHMARK_CASES = 25
@@ -104,7 +106,10 @@ def create_run(version_id:int,provider_id:str,model:str,actor:str,*,prompt_versi
     if provider_id not in {"parallel","openai","ollama","manual_import"}:raise ValueError("Choose a configured provider or manual import.")
     if provider_id=="parallel" and model!="parallel":raise ValueError("The Parallel integration supports the `parallel` model only.")
     if not isinstance(model,str) or not model.strip() or not isinstance(actor,str) or not actor.strip():raise ValueError("Model identifier and creator label are required.")
+    if security_metadata.safe_label(model.strip())[1] or security_metadata.safe_label(model_version.strip())[1]:
+        raise ValueError("Model identifiers and revision labels must not contain credentials or secrets.")
     if configuration is not None and not isinstance(configuration,dict):raise ValueError("Run configuration must be a JSON object.")
+    configuration=security_metadata.validate_configuration(configuration or {})
     version=golden_datasets.version_detail(version_id)
     if not version or version["status"] not in {"approved","approved_demo"}:raise ValueError("Benchmark runs require an approved immutable dataset version.")
     profile=rows("SELECT * FROM benchmark_profiles WHERE version_id=?",(version_id,))
@@ -116,7 +121,7 @@ def create_run(version_id:int,provider_id:str,model:str,actor:str,*,prompt_versi
         if not found:raise ValueError("Prompt version was not found.")
         prompt=found[0]
         if prompt["dataset_version_id"] not in (None,version_id):raise ValueError("This prompt version is associated with a different dataset version.")
-    config={"score_scale":"1-5_v1","provider_id":provider_id,"model":model.strip(),"prompt_version_id":prompt_version_id,**(configuration or {})}
+    config={"score_scale":"1-5_v1","provider_id":provider_id,"model":model.strip(),"prompt_version_id":prompt_version_id,**configuration}
     with connection() as c:
         busy=c.execute("SELECT id FROM benchmark_runs WHERE version_id=? AND provider_id=? AND requested_model=? AND COALESCE(prompt_version_id,0)=COALESCE(?,0) AND status IN ('queued','running') LIMIT 1",
             (version_id,provider_id,model.strip(),prompt_version_id)).fetchone()
@@ -138,7 +143,16 @@ def run_cases(run_id:int)->list[dict[str,Any]]:
 def _run(run_id:int)->dict[str,Any]:
     found=rows("SELECT r.*,v.version_number,v.status AS version_status,d.name AS dataset_name,p.category FROM benchmark_runs r JOIN golden_dataset_versions v ON v.id=r.version_id JOIN golden_datasets d ON d.id=v.dataset_id LEFT JOIN benchmark_profiles p ON p.id=r.profile_id WHERE r.id=?",(run_id,))
     if not found:raise ValueError("Benchmark run was not found.")
-    out=found[0];out["configuration"]=_json(out.pop("configuration_json"),{});return out
+    out=found[0]
+    out["configuration"],redacted_fields=security_metadata.sanitize_configuration(_json(out.pop("configuration_json"),{}))
+    out["configuration_redacted"]=bool(redacted_fields)
+    out["requested_model"],out["model_identity_redacted"]=security_metadata.safe_label(out["requested_model"])
+    revision=out.get("model_version")
+    revision_redacted=False
+    if revision is not None:
+        out["model_version"],revision_redacted=security_metadata.safe_label(revision)
+    out["model_identity_redacted"]=out["model_identity_redacted"] or revision_redacted
+    return out
 
 def _latest_response(case_id:int,successful_only:bool=False)->dict[str,Any]|None:
     where="AND status='completed'" if successful_only else ""
@@ -295,10 +309,17 @@ def rule_evaluate(run_case_id:int,response_id:int,actor:str)->dict[str,Any]:
     return {"results":out,"summary":summary}
 
 def runs()->list[dict[str,Any]]:
-    return rows("""SELECT r.*,d.name AS dataset_name,v.version_number,p.category,
+    result=rows("""SELECT r.*,d.name AS dataset_name,v.version_number,p.category,
         (SELECT COUNT(*) FROM benchmark_run_cases c WHERE c.run_id=r.id) case_count,
         (SELECT COUNT(*) FROM benchmark_responses x JOIN benchmark_run_cases c ON c.id=x.run_case_id WHERE c.run_id=r.id AND x.status='completed' AND x.attempt_number=(SELECT MAX(x2.attempt_number) FROM benchmark_responses x2 WHERE x2.run_case_id=x.run_case_id)) response_count
         FROM benchmark_runs r JOIN golden_dataset_versions v ON v.id=r.version_id JOIN golden_datasets d ON d.id=v.dataset_id LEFT JOIN benchmark_profiles p ON p.id=r.profile_id ORDER BY r.id DESC""")
+    for item in result:
+        item["requested_model"],item["model_identity_redacted"]=security_metadata.safe_label(item["requested_model"])
+        revision=item.get("model_version")
+        if revision is not None:
+            item["model_version"],redacted=security_metadata.safe_label(revision)
+            item["model_identity_redacted"]=item["model_identity_redacted"] or redacted
+    return result
 
 def run_report(run_id:int)->dict[str,Any]:
     run=_run(run_id);cases=[];counts={"completed":0,"failed":0,"missing":0};observations={"human":{},"automated":{},"rule_based":{}}
@@ -407,10 +428,21 @@ def compare_runs(run_ids:list[int],method:str="human")->dict[str,Any]:
     if not isinstance(run_ids,list) or len(run_ids)<2 or len(set(run_ids))!=len(run_ids):raise ValueError("Choose at least two distinct benchmark runs.")
     if method not in {"human","automated","rule_based"}:raise ValueError("Choose one evaluation method; methods are never combined.")
     reports=[_scores_for_run(i,method) for i in run_ids];runs_meta=[x[1]["run"] for x in reports]
-    signatures={(x["version_id"],x["prompt_version_id"],x["configuration"].get("score_scale"),method) for x in runs_meta}
     warnings=[]
-    if len({x["version_id"] for x in runs_meta})!=1:warnings.append("Runs use different immutable dataset versions; case-level results may not be comparable.")
-    if len({x["prompt_version_id"] for x in runs_meta})!=1:warnings.append("Runs use different prompt versions; treat this as a prompt comparison, not an isolated model comparison.")
+    same_dataset=len({x["version_id"] for x in runs_meta})==1
+    same_prompt=len({x["prompt_version_id"] for x in runs_meta})==1
+    same_scale=len({x["configuration"].get("score_scale","1-5_v1") for x in runs_meta})==1
+    def evaluation_configuration(run:dict[str,Any])->dict[str,Any]:
+        excluded={"provider_id","model","prompt_version_id"}
+        return {key:value for key,value in run["configuration"].items() if key not in excluded}
+    has_redacted_configuration=any(x.get("configuration_redacted") for x in runs_meta)
+    same_evaluation_configuration=(not has_redacted_configuration and
+        len({json.dumps(evaluation_configuration(x),sort_keys=True,default=str) for x in runs_meta})==1)
+    if not same_dataset:warnings.append("Runs use different immutable dataset versions; case-level results may not be comparable.")
+    if not same_prompt:warnings.append("Runs use different prompt versions; treat this as a prompt comparison, not an isolated model comparison.")
+    if not same_scale:warnings.append("Runs use different score scales; paired statistical comparisons are disabled.")
+    if not same_evaluation_configuration:warnings.append("Runs use different evaluation configurations; paired statistical comparisons are disabled.")
+    if has_redacted_configuration:warnings.append("Sensitive legacy configuration fields were redacted; comparability cannot be established.")
     if method=="automated":warnings.append("Automated scores are provider-assisted findings, not ground truth.")
     scores=[];per_run=[]
     for run,data in zip(runs_meta,reports):
@@ -433,7 +465,45 @@ def compare_runs(run_ids:list[int],method:str="human")->dict[str,Any]:
                 slot=cat.setdefault(run_id,{}).setdefault(criterion,[])
                 if isinstance(value,(int,float)):slot.append(value)
     category_summary={cat:{run_id:{dim:{"mean":sum(vals)/len(vals),"n":len(vals)} for dim,vals in dims.items()} for run_id,dims in byrun.items()} for cat,byrun in category_summary.items()}
-    return {"method":method,"runs":per_run,"test_cases":scores,"category_summary":category_summary,"warnings":sorted(set(warnings)),"comparable_dataset":len({x["version_id"] for x in runs_meta})==1,"scale":"Human/automated criteria use 1–5; rule checks use binary pass rate and are reported separately."}
+    compatible=same_dataset and same_prompt and same_scale and same_evaluation_configuration
+    statistical_tests:dict[str,Any]={"available":compatible,"comparisons":{},"familywise_adjustment":"Holm-Bonferroni across all pair-by-criterion tests."}
+    if compatible:
+        raw_tests={}
+        test_meta={}
+        for left_index in range(len(run_ids)):
+            for right_index in range(left_index+1,len(run_ids)):
+                left_id,right_id=run_ids[left_index],run_ids[right_index]
+                left_data,right_data=reports[left_index][0],reports[right_index][0]
+                common=sorted((set(left_data)&set(right_data))-{key for key in left_data if key.startswith("__criterion__")})
+                dimensions=sorted(set.intersection(*(
+                    set(left_data[key])&set(right_data[key]) for key in common
+                ))) if common else []
+                for dimension in dimensions:
+                    old_values=[];new_values=[]
+                    for key in common:
+                        old_value=left_data[key].get(dimension);new_value=right_data[key].get(dimension)
+                        if isinstance(old_value,(int,float)) and not isinstance(old_value,bool) and isinstance(new_value,(int,float)) and not isinstance(new_value,bool):
+                            old_values.append(float(old_value));new_values.append(float(new_value))
+                    test_key=f"run {left_id} vs run {right_id} · {dimension}"
+                    raw_tests[test_key]=paired_comparison(old_values,new_values)
+                    test_meta[test_key]={"baseline_run_id":left_id,"candidate_run_id":right_id,"criterion":dimension}
+        adjusted=compare_metric_family(raw_tests)
+        statistical_tests["comparisons"]={key:{**test_meta[key],**value} for key,value in adjusted.items()}
+        statistical_tests["warning"]="Matched test cases are the unit of analysis; inspect sample size, dependence, judge method, and practical effect before drawing conclusions."
+    else:
+        statistical_tests["warning"]="The selected runs have incompatible benchmark, prompt, score-scale, or evaluator configurations; inferential comparison is disabled."
+    rankings={}
+    if compatible:
+        for dimension in sorted({key for data,_ in reports for case in data.values() if isinstance(case,dict) for key,value in case.items() if isinstance(value,(int,float)) and not isinstance(value,bool)}):
+            entries=[]
+            for run_id,(data,_) in zip(run_ids,reports):
+                values=[case[dimension] for key,case in data.items() if not key.startswith("__criterion__") and dimension in case and isinstance(case[dimension],(int,float)) and not isinstance(case[dimension],bool)]
+                if values:entries.append({"run_id":run_id,"model":_run(run_id)["requested_model"],"mean":sum(values)/len(values),"n":len(values)})
+            rankings[dimension]=sorted(entries,key=lambda item:(-item["mean"],item["run_id"]))
+    return {"method":method,"runs":per_run,"test_cases":scores,"category_summary":category_summary,
+        "warnings":sorted(set(warnings)),"comparable_dataset":same_dataset,
+        "comparable_configuration":compatible,"statistical_tests":statistical_tests,"rankings":rankings,
+        "scale":"Human/automated criteria use 1–5; rule checks use binary pass rate and are reported separately."}
 
 def regression_report(baseline_id:int,new_id:int,method:str="human")->dict[str,Any]:
     comp=compare_runs([baseline_id,new_id],method);base,new=comp["runs"]
@@ -443,6 +513,8 @@ def regression_report(baseline_id:int,new_id:int,method:str="human")->dict[str,A
         incompatible.append("Regression comparison requires the same immutable dataset version.")
     if base_run["configuration"].get("score_scale","1-5_v1")!=new_run["configuration"].get("score_scale","1-5_v1"):
         incompatible.append("Regression comparison requires compatible score scales.")
+    if base_run.get("configuration_redacted") or new_run.get("configuration_redacted"):
+        incompatible.append("Regression comparison requires inspectable, non-sensitive evaluation configuration.")
     if base_run["prompt_version_id"]!=new_run["prompt_version_id"]:
         incompatible.append("Regression comparison requires the same prompt version; compare prompt changes in Prompt Benchmarking.")
     def evaluation_configuration(run:dict[str,Any])->dict[str,Any]:

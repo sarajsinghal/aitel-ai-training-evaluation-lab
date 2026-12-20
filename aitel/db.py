@@ -2,7 +2,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -25,7 +26,51 @@ def connection() -> Iterator[sqlite3.Connection]:
     finally:
         c.close()
 
+
+def _backup_before_schema_upgrade() -> None:
+    """Create and verify a non-overwriting SQLite backup before upgrading a file database."""
+    if str(DB_PATH) == ":memory:" or not DB_PATH.is_file():
+        return
+    source_uri = DB_PATH.resolve().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(source_uri, uri=True, timeout=15)) as source:
+        version = int(source.execute("PRAGMA user_version").fetchone()[0])
+        if version > 16:
+            raise RuntimeError(f"Database schema version {version} is newer than this application supports (16).")
+        if version >= 16:
+            return
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_path = DB_PATH.with_name(f"{DB_PATH.stem}.pre-v12-v16-{stamp}.db")
+        suffix = 1
+        while True:
+            candidate = backup_path if suffix == 1 else backup_path.with_name(
+                f"{backup_path.stem}.{suffix}{backup_path.suffix}"
+            )
+            try:
+                descriptor = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                suffix += 1
+                continue
+            os.close(descriptor)
+            backup_path = candidate
+            break
+        try:
+            with closing(sqlite3.connect(backup_path, timeout=15)) as backup:
+                source.backup(backup)
+            with closing(sqlite3.connect(backup_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=15)) as verified:
+                integrity = verified.execute("PRAGMA integrity_check").fetchone()
+                foreign_key_issues = verified.execute("PRAGMA foreign_key_check").fetchall()
+                if not integrity or integrity[0] != "ok" or foreign_key_issues:
+                    raise RuntimeError(
+                        f"Database backup verification failed at {backup_path}; the original database was not migrated."
+                    )
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not create and verify the pre-migration backup at {backup_path}; the original database was not migrated."
+            ) from exc
+
+
 def init_db() -> None:
+    _backup_before_schema_upgrade()
     with connection() as c:
         if str(DB_PATH) != ":memory:":
             # Enable WAL mode for concurrent Streamlit reads/writes without altering table schemas.
@@ -683,8 +728,166 @@ def init_db() -> None:
             BEGIN SELECT RAISE(ABORT,'assigned reviewer cannot be the same as original annotator'); END""",
         )
         for trigger in triggers:c.execute(trigger)
-        if c.execute("PRAGMA user_version").fetchone()[0] < 11:
+        schema_version = int(c.execute("PRAGMA user_version").fetchone()[0])
+        if schema_version < 11:
             c.execute("PRAGMA user_version=11")
+            schema_version = 11
+        if schema_version < 12:
+            for statement in (
+                """CREATE TABLE IF NOT EXISTS judge_validation_runs(
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL, dataset_version_id INTEGER REFERENCES golden_dataset_versions(id),
+                    judge_provider TEXT NOT NULL, judge_model TEXT NOT NULL, model_version TEXT NOT NULL DEFAULT '',
+                    prompt_version TEXT NOT NULL, evaluation_method TEXT NOT NULL,
+                    evaluation_configuration_json TEXT NOT NULL DEFAULT '{}', created_by TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+                """CREATE TABLE IF NOT EXISTS judge_validation_cases(
+                    id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES judge_validation_runs(id) ON DELETE CASCADE,
+                    case_key TEXT NOT NULL, category TEXT NOT NULL, reference_label_json TEXT NOT NULL,
+                    reference_source TEXT NOT NULL CHECK(reference_source='human_adjudicated'),
+                    adjudication_basis TEXT NOT NULL, judge_label_json TEXT NOT NULL,
+                    judge_run_ref TEXT NOT NULL DEFAULT '', repeat_index INTEGER NOT NULL DEFAULT 1 CHECK(repeat_index>0),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(run_id,case_key,repeat_index))""",
+                "CREATE INDEX IF NOT EXISTS idx_judge_validation_cases_run ON judge_validation_cases(run_id,category,case_key)",
+                """CREATE TABLE IF NOT EXISTS bias_studies(
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL, judge_provider TEXT NOT NULL, judge_model TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL, seed INTEGER NOT NULL, configuration_json TEXT NOT NULL DEFAULT '{}',
+                    created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+                """CREATE TABLE IF NOT EXISTS bias_trials(
+                    id INTEGER PRIMARY KEY, study_id INTEGER NOT NULL REFERENCES bias_studies(id) ON DELETE CASCADE,
+                    case_key TEXT NOT NULL, category TEXT NOT NULL, prompt TEXT NOT NULL,
+                    response_a TEXT NOT NULL, response_b TEXT NOT NULL, first_position TEXT NOT NULL CHECK(first_position IN ('A','B')),
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(study_id,case_key))""",
+                """CREATE TABLE IF NOT EXISTS bias_evaluations(
+                    id INTEGER PRIMARY KEY, trial_id INTEGER NOT NULL REFERENCES bias_trials(id) ON DELETE CASCADE,
+                    presentation TEXT NOT NULL CHECK(presentation IN ('original','reversed')),
+                    choice_position TEXT NOT NULL CHECK(choice_position IN ('left','right','tie','neither')),
+                    score_left REAL CHECK(score_left IS NULL OR score_left BETWEEN 1 AND 5),
+                    score_right REAL CHECK(score_right IS NULL OR score_right BETWEEN 1 AND 5),
+                    created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(trial_id,presentation))""",
+                "CREATE INDEX IF NOT EXISTS idx_bias_trials_study ON bias_trials(study_id,category)",
+            ):
+                c.execute(statement)
+            c.execute("PRAGMA user_version=12")
+            schema_version = 12
+        if schema_version < 13:
+            for statement in (
+                """CREATE TABLE IF NOT EXISTS preference_datasets(
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, description TEXT NOT NULL DEFAULT '',
+                    created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+                """CREATE TABLE IF NOT EXISTS preference_dataset_versions(
+                    id INTEGER PRIMARY KEY, dataset_id INTEGER NOT NULL REFERENCES preference_datasets(id) ON DELETE RESTRICT,
+                    version_number INTEGER NOT NULL CHECK(version_number>0),
+                    status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','approved')),
+                    split_seed INTEGER, split_ratios_json TEXT NOT NULL DEFAULT '{}',
+                    created_by TEXT NOT NULL, approved_by TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(dataset_id,version_number))""",
+                """CREATE TABLE IF NOT EXISTS preference_records(
+                    id INTEGER PRIMARY KEY, version_id INTEGER NOT NULL REFERENCES preference_dataset_versions(id) ON DELETE CASCADE,
+                    prompt TEXT NOT NULL, response_a TEXT NOT NULL, response_b TEXT NOT NULL,
+                    preferred_response TEXT NOT NULL CHECK(preferred_response IN ('A','B','Tie','Neither')),
+                    model_a TEXT NOT NULL DEFAULT '', model_b TEXT NOT NULL DEFAULT '', reviewer TEXT NOT NULL,
+                    confidence REAL CHECK(confidence IS NULL OR confidence BETWEEN 0 AND 1),
+                    rationale TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
+                    provenance_type TEXT NOT NULL CHECK(provenance_type IN ('human_review','legacy_import','external_dataset','synthetic_demo')),
+                    provenance_details TEXT NOT NULL, qa_status TEXT NOT NULL DEFAULT 'pending'
+                        CHECK(qa_status IN ('pending','approved','rejected')),
+                    prompt_hash TEXT NOT NULL, pair_hash TEXT NOT NULL,
+                    split TEXT CHECK(split IS NULL OR split IN ('train','validation','test')),
+                    source_preference_id INTEGER REFERENCES preferences(id) ON DELETE SET NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(version_id,pair_hash,reviewer))""",
+                "CREATE INDEX IF NOT EXISTS idx_preference_records_version ON preference_records(version_id,split,qa_status)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_preference_records_reviewer_ci ON preference_records(version_id,pair_hash,lower(trim(reviewer)))",
+                """CREATE TABLE IF NOT EXISTS reward_model_evaluations(
+                    id INTEGER PRIMARY KEY, version_id INTEGER NOT NULL REFERENCES preference_dataset_versions(id) ON DELETE RESTRICT,
+                    model_name TEXT NOT NULL, model_revision TEXT NOT NULL DEFAULT '', score_source TEXT NOT NULL,
+                    sample_count INTEGER NOT NULL CHECK(sample_count>=0), pairwise_accuracy REAL,
+                    category_results_json TEXT NOT NULL DEFAULT '{}', predictions_json TEXT NOT NULL,
+                    created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+                """CREATE TRIGGER IF NOT EXISTS trg_preference_record_approved_insert
+                    BEFORE INSERT ON preference_records
+                    WHEN EXISTS(SELECT 1 FROM preference_dataset_versions v WHERE v.id=NEW.version_id AND v.status='approved')
+                    BEGIN SELECT RAISE(ABORT,'approved preference dataset versions are immutable'); END""",
+                """CREATE TRIGGER IF NOT EXISTS trg_preference_record_approved_update
+                    BEFORE UPDATE ON preference_records
+                    WHEN EXISTS(SELECT 1 FROM preference_dataset_versions v WHERE v.id=OLD.version_id AND v.status='approved')
+                      OR EXISTS(SELECT 1 FROM preference_dataset_versions v WHERE v.id=NEW.version_id AND v.status='approved')
+                    BEGIN SELECT RAISE(ABORT,'approved preference dataset versions are immutable'); END""",
+                """CREATE TRIGGER IF NOT EXISTS trg_preference_record_approved_delete
+                    BEFORE DELETE ON preference_records
+                    WHEN EXISTS(SELECT 1 FROM preference_dataset_versions v WHERE v.id=OLD.version_id AND v.status='approved')
+                    BEGIN SELECT RAISE(ABORT,'approved preference dataset versions are immutable'); END""",
+                """CREATE TRIGGER IF NOT EXISTS trg_preference_version_approved_update
+                    BEFORE UPDATE ON preference_dataset_versions WHEN OLD.status='approved'
+                    BEGIN SELECT RAISE(ABORT,'approved preference dataset versions are immutable'); END""",
+                """CREATE TRIGGER IF NOT EXISTS trg_preference_version_approved_delete
+                    BEFORE DELETE ON preference_dataset_versions WHEN OLD.status='approved'
+                    BEGIN SELECT RAISE(ABORT,'approved preference dataset versions are immutable'); END""",
+            ):
+                c.execute(statement)
+            c.execute("PRAGMA user_version=13")
+            schema_version = 13
+        if schema_version < 14:
+            for statement in (
+                """CREATE TABLE IF NOT EXISTS experiment_manifests(
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL, benchmark_run_id INTEGER REFERENCES benchmark_runs(id),
+                    dataset_version_id INTEGER REFERENCES golden_dataset_versions(id),
+                    dataset_sha256 TEXT NOT NULL DEFAULT '', provider_id TEXT NOT NULL DEFAULT '',
+                    model_name TEXT NOT NULL DEFAULT '', model_revision TEXT NOT NULL DEFAULT '',
+                    prompt_version_id INTEGER REFERENCES benchmark_prompts(id), prompt_sha256 TEXT NOT NULL DEFAULT '',
+                    evaluation_method TEXT NOT NULL, random_seed INTEGER,
+                    configuration_json TEXT NOT NULL, configuration_sha256 TEXT NOT NULL,
+                    environment_json TEXT NOT NULL DEFAULT '{}', results_json TEXT NOT NULL DEFAULT '{}',
+                    created_by TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""",
+                "CREATE INDEX IF NOT EXISTS idx_experiment_manifests_created ON experiment_manifests(created_at)",
+                """CREATE TABLE IF NOT EXISTS benchmark_designs(
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL, version_number INTEGER NOT NULL CHECK(version_number>0),
+                    objective TEXT NOT NULL, dataset_version_id INTEGER REFERENCES golden_dataset_versions(id),
+                    design_json TEXT NOT NULL, validation_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'draft' CHECK(status IN ('draft','approved')),
+                    created_by TEXT NOT NULL, approved_by TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(name,version_number))""",
+                "CREATE INDEX IF NOT EXISTS idx_benchmark_designs_created ON benchmark_designs(created_at)",
+            ):
+                c.execute(statement)
+            c.execute("PRAGMA user_version=14")
+            schema_version = 14
+        if schema_version < 15:
+            run_columns = {row["name"] for row in c.execute("PRAGMA table_info(judge_validation_runs)")}
+            if "rubric_version" not in run_columns:
+                c.execute("ALTER TABLE judge_validation_runs ADD COLUMN rubric_version TEXT NOT NULL DEFAULT ''")
+            if "rubric_json" not in run_columns:
+                c.execute("ALTER TABLE judge_validation_runs ADD COLUMN rubric_json TEXT NOT NULL DEFAULT '{}'")
+            c.execute(
+                """CREATE TABLE IF NOT EXISTS judge_execution_attempts(
+                    id INTEGER PRIMARY KEY,
+                    run_id INTEGER NOT NULL REFERENCES judge_validation_runs(id) ON DELETE CASCADE,
+                    case_key TEXT NOT NULL,
+                    category TEXT NOT NULL,
+                    input_prompt TEXT NOT NULL,
+                    input_response TEXT NOT NULL,
+                    rubric_json TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','completed','failed')),
+                    output_json TEXT NOT NULL DEFAULT '{}',
+                    error_type TEXT,
+                    error_message TEXT,
+                    provider_request_id TEXT,
+                    validation_case_id INTEGER REFERENCES judge_validation_cases(id) ON DELETE SET NULL,
+                    created_by TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    completed_at TEXT
+                )"""
+            )
+            c.execute("CREATE INDEX IF NOT EXISTS idx_judge_execution_attempts_run ON judge_execution_attempts(run_id,created_at)")
+            c.execute("PRAGMA user_version=15")
+            schema_version = 15
+        if schema_version < 16:
+            manifest_columns = {row["name"] for row in c.execute("PRAGMA table_info(experiment_manifests)")}
+            if "source_revision_sha256" not in manifest_columns:
+                c.execute("ALTER TABLE experiment_manifests ADD COLUMN source_revision_sha256 TEXT NOT NULL DEFAULT ''")
+            if "git_commit_sha256" not in manifest_columns:
+                c.execute("ALTER TABLE experiment_manifests ADD COLUMN git_commit_sha256 TEXT NOT NULL DEFAULT ''")
+            c.execute("PRAGMA user_version=16")
 
 def safe_select(sql: str, args: tuple[Any, ...] = (), limit: int = 1000) -> list[dict[str, Any]]:
     """Run a bounded, read-only SELECT against application tables only."""

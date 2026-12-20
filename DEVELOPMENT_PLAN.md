@@ -1,5 +1,14 @@
 # AITEL development plan and progress
 
+## Advanced Evaluation and Preference Workflows (local implementation)
+
+- Added judge-output validation against human-adjudicated references, repeated-run agreement, seeded position reversal, paired confidence intervals/permutation tests, Holm adjustment, and configuration-gated benchmark significance comparisons.
+- Added versioned preference data with independent QA, prompt-grouped train/validation/test splits, Cohen/Fleiss agreement, exploratory Bradley–Terry rankings, and held-out reward-model score evaluation.
+- Added an optional local-only Hugging Face/TRL DPO CLI with local model requirements, output-path protection, resource preflight, before/after validation, and separate training dependencies. No model was downloaded and no training run was started.
+- Added benchmark design validation, secret-minimized experiment manifests, and additive SQLite schema migrations through v14. Existing database records are preserved; file upgrades require a verified backup and use transactional migrations.
+- Added ten specialist routes without replacing existing workspaces. Authentication, RBAC, tenant isolation, durable storage, and independent scientific benchmark validation remain deployment/operations work.
+- Verification results and environment caveats are recorded in `AITEL_PHASE_1_IMPLEMENTATION_REPORT.md`.
+
 ## AITEL v2.1.0 — Shell redesign, workflow usability, and release remediation (2026-12-17)
 
 - **Completed:** Migrated application shell to grouped `st.navigation` across `app.py`, `35` `app_pages/*.py` wrappers, `aitel/dashboard_ui.py`, and `aitel/workspace_pages.py` with dual dark/light themes, top context bar, two-tier Overview telemetry, slim ECharts, and responsive layouts.

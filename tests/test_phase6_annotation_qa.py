@@ -61,7 +61,7 @@ class Phase1AnnotationQATests(unittest.TestCase):
         db.init_db()
 
         with db.connection() as c:
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 11)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 16)
             self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             self.assertEqual(c.execute("PRAGMA foreign_key_check").fetchall(), [])
             self.assertEqual(c.execute("SELECT COUNT(*) FROM golden_datasets").fetchone()[0], before_datasets)

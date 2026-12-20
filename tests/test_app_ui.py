@@ -101,6 +101,28 @@ class AppUiTests(unittest.TestCase):
         video_lab.MEDIA_ROOT = self.old_media
         self.tmp.cleanup()
 
+    def test_advanced_workspaces_render_without_provider_calls(self):
+        routes = (
+            "Judge Validation",
+            "Bias Testing",
+            "Statistical Analysis",
+            "Preference Dataset Management",
+            "Preference Analysis",
+            "Reward Model Evaluation",
+            "DPO Training",
+            "Experiment Tracking",
+            "Benchmark Design",
+            "Governance & Audit",
+        )
+        self.assertTrue(all(route in workspace_pages.ROUTE_TO_PAGE_PATH for route in routes))
+        at = AppTest.from_file(_app_path(), default_timeout=45)
+        at.run()
+        self.assertEqual(len(at.exception), 0, [error.value for error in at.exception])
+        for route in routes:
+            with self.subTest(route=route):
+                at.switch_page(workspace_pages.ROUTE_TO_PAGE_PATH[route]).run()
+                self.assertEqual(len(at.exception), 0, [error.value for error in at.exception])
+
     def test_overview_renders_empty_state_with_tabs_and_no_writes(self):
         before = db.rows("SELECT COUNT(*) AS n FROM evaluator_profiles")[0]["n"]
         at = AppTest.from_file(_app_path(), default_timeout=30)
@@ -272,7 +294,7 @@ class AppUiTests(unittest.TestCase):
         at.run()
         self.assertEqual(len(at.exception), 0, [e.value for e in at.exception])
 
-        self.assertEqual(len(workspace_pages.NAV_ITEMS), 35)
+        self.assertEqual(len(workspace_pages.NAV_ITEMS), 45)
         for item in workspace_pages.NAV_ITEMS:
             page_path = f"app_pages/{item['slug']}.py"
             with self.subTest(route=item["route"]):

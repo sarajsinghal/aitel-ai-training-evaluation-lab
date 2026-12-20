@@ -122,7 +122,7 @@ class Phase4Tests(unittest.TestCase):
         with db.connection() as c:
             self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0],"ok")
             self.assertEqual(c.execute("PRAGMA foreign_key_check").fetchall(),[])
-            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0],11)
+            self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0],16)
         with self.assertRaises(Exception):db.safe_select("SELECT * FROM golden_version_examples")
 
 if __name__=="__main__":unittest.main()

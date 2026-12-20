@@ -1,5 +1,14 @@
 # AITEL release history
 
+## Advanced Evaluation and Preference Workflows (local implementation)
+
+- Added human-adjudicated LLM judge validation, repeated-run consistency, seeded response-order reversal, paired confidence intervals/permutation tests, Holm adjustment, and configuration-gated benchmark significance comparisons.
+- Added versioned preference datasets with independent QA, prompt-disjoint splits, inter-rater analysis, exploratory Bradley–Terry rankings, and held-out reward-score evaluation.
+- Added an opt-in, local-files-only DPO CLI with isolated dependencies and hardware/output guards; no training or model download was run during implementation.
+- Added benchmark-design checks, secret-minimized experiment manifests, and SQLite schema migrations through v16 with verified pre-upgrade backups and rollback tests.
+- Corrected judge label canonicalization and unique-case reporting, added paired position-bias inference safeguards, fixed fixed-rater preference agreement reporting, and added source/Git fingerprints to experiment manifests.
+- Kept Streamlit CORS/XSRF protections enabled in the dev container and application configuration. Authentication, RBAC, and tenant isolation remain deployment requirements.
+
 ## AITEL v2.1.0 — Product UI Redesign & Workflow Usability
 
 - **Modular Navigation & Application Shell:** Split the monolithic `app.py` page switch into `app.py` (`st.navigation` grouped sidebar across 35 routes), `app_pages/` thin page wrappers, `aitel/workspace_pages.py`, and `aitel/dashboard_ui.py` with a product top header bar, breadcrumbs, provider/DB telemetry chips, and responsive dark/light theme support (`.streamlit/config.toml` and `aitel/assets/aitel_logo.svg`).

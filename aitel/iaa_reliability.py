@@ -7,6 +7,7 @@ import itertools
 import json
 import math
 from collections import Counter, defaultdict
+from numbers import Integral
 from typing import Any
 
 from aitel import language_studio, taxonomy
@@ -63,7 +64,7 @@ def cohen_kappa_categorical(
             if lbl not in counts[a]:
                 counts[a][lbl] = 0
         counts[a][b] = counts[a].get(b, 0) + 1
-        if a.casefold() == b.casefold():
+        if _norm_text(a) == _norm_text(b):
             agree += 1
         else:
             disagreements_counter[(a, b)] += 1
@@ -206,14 +207,29 @@ def weighted_cohen_kappa(
     """Compute linear or quadratic weighted Cohen's kappa, exact/adjacent agreement, and MAE on ordinal ratings."""
     if weight_scheme not in {"linear", "quadratic"}:
         raise ValueError("Weight scheme must be 'linear' or 'quadratic'.")
+    if (isinstance(min_score, bool) or not isinstance(min_score, Integral)
+            or isinstance(max_score, bool) or not isinstance(max_score, Integral)):
+        raise ValueError("Ordinal range boundaries must be integers.")
     span = max_score - min_score
     if span <= 0:
         raise ValueError("Ordinal range must span at least two distinct values.")
-    cleaned = [
-        (int(a), int(b))
-        for a, b in pairs
-        if min_score <= int(a) <= max_score and min_score <= int(b) <= max_score
-    ]
+    cleaned: list[tuple[int, int]] = []
+    incomplete_pairs = 0
+    out_of_range_pairs = 0
+    for pair in pairs:
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            raise ValueError("Each ordinal pair must contain exactly two ratings.")
+        a, b = pair
+        if a is None or b is None:
+            incomplete_pairs += 1
+            continue
+        if (isinstance(a, bool) or not isinstance(a, Integral)
+                or isinstance(b, bool) or not isinstance(b, Integral)):
+            raise ValueError("Ordinal ratings must be integers or missing.")
+        if not min_score <= a <= max_score or not min_score <= b <= max_score:
+            out_of_range_pairs += 1
+            continue
+        cleaned.append((int(a), int(b)))
     n = len(cleaned)
     axis = list(range(min_score, max_score + 1))
     matrix = {r: {c: 0 for c in axis} for r in axis}
@@ -230,6 +246,8 @@ def weighted_cohen_kappa(
             "weight_scheme": weight_scheme,
             "unavailable_reason": "No eligible paired ordinal scores are available.",
             "confusion_matrix": matrix,
+            "excluded_incomplete_pairs": incomplete_pairs,
+            "excluded_out_of_range_pairs": out_of_range_pairs,
         }
 
     exact = sum(1 for a, b in cleaned if a == b) / n
@@ -246,6 +264,8 @@ def weighted_cohen_kappa(
             "weight_scheme": weight_scheme,
             "unavailable_reason": "Weighted kappa requires at least two paired items.",
             "confusion_matrix": matrix,
+            "excluded_incomplete_pairs": incomplete_pairs,
+            "excluded_out_of_range_pairs": out_of_range_pairs,
         }
 
     row_tot = Counter(a for a, _ in cleaned)
@@ -278,6 +298,8 @@ def weighted_cohen_kappa(
         "weight_scheme": weight_scheme,
         "unavailable_reason": reason,
         "confusion_matrix": matrix,
+        "excluded_incomplete_pairs": incomplete_pairs,
+        "excluded_out_of_range_pairs": out_of_range_pairs,
     }
 
 

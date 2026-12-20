@@ -84,7 +84,7 @@ class Phase35OllamaTests(unittest.TestCase):
             db.init_db()
             db.init_db()
             with db.connection() as c:
-                self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 11)
+                self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 16)
                 self.assertEqual(c.execute("PRAGMA integrity_check").fetchone()[0], "ok")
                 self.assertEqual(c.execute("PRAGMA foreign_key_check").fetchall(), [])
                 self.assertEqual(c.execute("SELECT COUNT(*) FROM annotation_review_assignments").fetchone()[0], before_assigns)
@@ -93,7 +93,7 @@ class Phase35OllamaTests(unittest.TestCase):
             self.assertEqual(db.safe_select("SELECT COUNT(*) AS n FROM ai_assistant_suggestions")[0]["n"], 0)
         else:
             with db.connection() as c:
-                self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 11)
+                self.assertEqual(c.execute("PRAGMA user_version").fetchone()[0], 16)
             self.assertEqual(db.safe_select("SELECT COUNT(*) AS n FROM ai_assistant_suggestions")[0]["n"], 0)
 
     def test_ollama_health_check_and_model_discovery(self):
